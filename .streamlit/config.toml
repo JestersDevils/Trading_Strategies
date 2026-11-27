@@ -1,0 +1,8 @@
+[server]
+# Only reachable from this computer: the app holds your Alpaca keys in the browser session.
+address = "localhost"
+port = 8501
+headless = false
+
+[browser]
+gatherUsageStats = false

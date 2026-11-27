@@ -1,0 +1,5 @@
+alpaca-py>=0.45
+numpy>=2.0
+pandas>=2.2
+plotly>=6.0
+streamlit>=1.50

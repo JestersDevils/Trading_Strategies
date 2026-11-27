@@ -1,0 +1,172 @@
+# Strategy Lab
+
+A local web app to pick one of the strategies from this repo, choose a US stock, pull bars from Alpaca,
+backtest it, replay it bar by bar, and run it live against an Alpaca **paper** account.
+
+## Run
+
+```
+pip install -r strategy_app/requirements.txt
+strategy_app\run_app.bat            (or, from the repo root: python -m streamlit run strategy_app/app.py)
+```
+
+It opens at http://localhost:8501 and is only reachable from this computer (`.streamlit/config.toml`).
+Paste your Alpaca key ID and secret in the sidebar, or set `ALPACA_API_KEY` / `ALPACA_SECRET_KEY`.
+Keys live only in the browser session. To try it without keys, pick **Demo (synthetic)** as the data source.
+Every input has a tooltip (the ⓘ next to it) explaining what it does.
+
+## Tabs
+
+| Tab | What it does |
+|---|---|
+| Backtest | Metrics, price chart with indicator overlays, buy / sell / short / cover markers, stop and target lines, indicator panels, equity vs buy & hold, trade list (CSV download). |
+| Replay | Steps through the history bar by bar (play, pause, or drag the slider). Each step only uses bars up to that point, so you see what the strategy knew at the time. |
+| Live paper | Polls Alpaca, evaluates the strategy on each **closed** bar and, if you switch it on, sends orders to your paper account when the target position changes. Shows paper equity, position, event log and recent orders. |
+| Data | The raw bars, with a CSV download. |
+
+## Sidebar
+
+- **Category / Strategy**: 47 strategies in 12 families. The caption under each says what it does and which scripts it came from.
+- **Preset**: parameter sets taken from the original scripts, where a family had several.
+- **Direction**: long only, short only, or long & short (reversing). Strategies with their own short rules use them;
+  the rest open a short on their exit signal and cover on their entry signal ("mirrored" below).
+- **Use the strategy's exit rules**: on = the original script's stop / target / time exit / sizing, summarised under
+  the checkbox; off = set your own under **Risk & exits**.
+
+## How trades are simulated
+
+- Signals are evaluated at a bar's close and filled at the **next bar's open**, plus slippage (bps per side).
+  Stop-entry strategies (Heikin-Ashi pullback, the bearish-breakdown patterns) fill on the next bar if price trades
+  through their level.
+- Stops: none, the strategy's own level (e.g. opening-range low, Supertrend line), fixed or trailing ATR, or fixed %.
+  Targets: none, %, or an ATR multiple. A bar that gaps through a stop or target fills at the open. If one bar touches
+  both, the stop is assumed to come first.
+- Optional time exit after N bars, and flat-at-end-of-day for intraday backtests.
+- Position size is a % of equity or a % of equity risked to the stop, never more than equity (no leverage).
+- A position still open at the end is shown separately, not counted as a closed trade.
+
+## Live paper mode: what to know
+
+- The trading client is hard-wired to `paper=True`; this app cannot reach a live account.
+- Orders are off until you turn on the toggle. By default it only acts on signals that appear *after* you press Start.
+  **Sync position on start** makes it take the strategy's current position immediately.
+- A reversal takes two polls: close the old position, then open the new one once the close has filled.
+- Exits close the entire position it finds for the symbol, including shares you traded by hand.
+- Stops and targets are checked on closed bars and acted on with market orders, not left as resting orders at Alpaca.
+  Stop-entry strategies get a real stop order for the next bar, cancelled if it has not filled by then.
+- Short selling needs a margin-enabled paper account and a shortable symbol.
+- The loop runs only while the browser tab is open, and rebuilds the strategy state each poll from the last
+  *N* bars (**Bars of history**).
+- Free Alpaca accounts get the IEX feed (real-time, IEX volume only). SIP needs a paid plan for the most recent 15 minutes.
+
+## Strategies
+
+These are re-implementations of each script's entry and exit rules on a shared engine, not the original scripts run
+as they are. Results will not match the originals' own backtests exactly (different fill model, costs and sizing).
+NSE point-based settings (candle sizes, stops in points) were converted to % of price. Where an original booked profit
+in parts (e.g. 40% / 40% / 20%), the app exits the whole position at one target.
+
+| Category | Strategy | Shorts | Ported from |
+|---|---|---|---|
+| Adaptive | Kalman trend | mirrored | kalman_strategy.py, Adaptive_indicators.py |
+| Adaptive | Physics market state | mirrored | Physics_Market_State_VectorBT.py |
+| Adaptive | Regime-adaptive (trend / sideways) | mirrored | regime_strategy.py, Adaptive_indicators.py |
+| Adaptive | Volatility-adaptive EMA (VEMA) | mirrored | vema_backtester.py, Adaptive_indicators.py |
+| Bands & levels | Golden Ratio bands | mirrored | Golden Ratio Bands strategy.py |
+| Bands & levels | Golden Ratio midpoint levels | own rules | GoldenRatio1.py |
+| Breakouts | 52-week high breakout | mirrored | 52-Week_High_Breakout.py, BOH Filter.py (the BOH filter is an option here) |
+| Breakouts | Volatility-adjusted ATR breakout (VATR) | mirrored | vatr_strategy.py, Adaptive_indicators.py |
+| Breakouts | ZigZag breakout | mirrored | ZigZag_Strategy.py (entry bug fixed), zigzag_strategy.py, ZigZag_Strategy_Buy.py, zigzag_labeler.py |
+| Combined | Bollinger + RSI + Golden Cross | own rules | New: combines Bollinger Band breakout, RSI overbought/oversold (RSI_Analysis.py) and Golden Cross (GoldenCrossStrategy.py) |
+| Intraday | Golden number breakout (intraday only) | own rules | GoldenRatio3.py |
+| Intraday | Opening range breakout (intraday only) | own rules | BankNIFTY_ORB.py |
+| Intraday | Prior-day Fibonacci levels | own rules | GoldenRatio2.py |
+| Kernel regression | Multi Kernel Regression (MKR) | own rules | Multi_Kernel_Regression.py, 60min_MKR.py, 2_timeframe_MKR.py, 3_timeframe_MKR.py |
+| Kernel regression | Nadaraya-Watson + Supertrend | own rules | Nadaraya-Watson-Supertrend.py, Nadaraya_Watson_Live_Realistic_Backtest.py |
+| Kernel regression | Supertrend + kernel regression | own rules | Signal_Supertrend_Gaussian.py, Two_Supertrend_Gaussian_Enhanced.py, Two_Supertrend_Improved.py |
+| Kernel regression | UT Bot | own rules | LinReg_UT_Bot.py, Options_UT_Bot.py and Options_ST.py (underlying index signal; option legs not ported) |
+| Machine learning | ML classifier (walk-forward) | own rules | KNN_Hour_Min.py, KNN_ST_Hour_Min.py, MACD_KNN.py, ML_Ensemble_15.py, ML_Ensemble_D.py, ensemble_daily.py, ensemble_intraday.py, stacking_rf_xgb.py, stacking_supertrend_full.py, walkforward_stacked_*.py |
+| Moving averages | 3-EMA crossover | own rules | 3-EMA-Crossover.py |
+| Moving averages | DMI + EMA trend | own rules | DMI_EMA_Strategy.py |
+| Moving averages | EMA two-timeframe | own rules | EMA_Day_Min.py, EMA_Day_Min_BnF.py, EMA_Min_Day_Nifty_Options.py (underlying signal) |
+| Moving averages | Golden Cross | mirrored | GoldenCrossStrategy.py, Double Golden Cross strategy.py, ma_cross_optimizer.py |
+| Moving averages | Hull Suite | own rules | Regime_Adaptive_Hull_Suite_Strategy.py, Hull_Suite_Rolling_Walk_Forward.py (single parameter set) |
+| Moving averages | MACD crossover | own rules | MACD_KNN.py (MACD part; the KNN filter is in 'ML classifier') |
+| Moving averages | VIDYA bands | own rules | VIDYA_Trading_Strategy.py |
+| Patterns | Big bearish candle breakdown | short-side only | ClosingBelowLow_15Mins_1Candle.py |
+| Patterns | Buy after down bars | mirrored | buy_after_down_day.py |
+| Patterns | Two-bar bearish breakdown (45_5) | short-side only | 45_5.py |
+| RSI & oscillators | Adaptive RSI | mirrored | adaptive_rsi_strategy.py, Adaptive_indicators.py |
+| RSI & oscillators | RSI + MACD + Stochastic | mirrored | momentum_trading.py |
+| RSI & oscillators | RSI multi-timeframe | mirrored | RSI_60_D_W_Buy_Only.py, RSI_D_W_H.py, rsi_crossover_optimizer.py |
+| RSI & oscillators | RSI threshold | own rules | 60Mins_RSI_Optimize.py, RSI_Analysis.py |
+| RSI & oscillators | Squeeze Momentum | own rules | Squeeze_Momentum_Strategy_v1.py, squeeze_momentum_strategy_v2.py ... v7.py, TV_SqzMom_5Mins.py (LazyBear) |
+| RSI & oscillators | StochRSI cross | own rules | ADX_StochRSI.py, StochRSI_DMI.py |
+| RSI & oscillators | StochRSI daily + DMI | own rules | STRSI_ADX_New.py, DI_STOCH_Min_Day_Nifty_Options.py (underlying signal) |
+| Renko | Renko bricks | own rules | renko_brick.py, renko_heikinashi_strategy.py, Renko_HA_Supertrend_Swing_Exit_Experiment.py |
+| Supertrend | Heikin-Ashi Supertrend pullback | own rules | HA_Supertrend_Pullback_Swing_Strategy.py |
+| Supertrend | Kernel-ATR Supertrend | own rules | Kernel_Smoothed_Supertrend_Original.py, Adaptive_Bandwidth_Supertrend.py |
+| Supertrend | ML Adaptive Supertrend (k-means) | own rules | Algoalpha_Adaptive_Supertrend.py, MLAdaptiveSuperTrend.py, adaptive_supertrend_Algo.py, adaptive_supertrend_Algo_improved.py, adaptive_supertrend_Algo_stoploss.py, adaptive_supertrend_backtest.py, adaptive_supertrend_possize_full.py |
+| Supertrend | McGinley Dynamic Supertrend | mirrored | McGinley_Dynamic_Supertrend_Strategy.py, McGinley_Dynamic_Supertrend_Optimizer.py |
+| Supertrend | Supertrend (single) | own rules | One_Supertrend.py, Single_Supertrend_Strategy.py, TV_SuperTrend_5Mins.py, OHLC_Supertrend.py, OHLC_Supertrend_Position_Sizing.py, supertrend_backtest_enhanced.py, supertrend_baseline_yearly_metrics.py, supertrend_heikin_ashi_strategy_30.py, supertrend_optimization_with_risk.py, benchmark_supertrend.py, 6_2_Options.py, 6_2_Options_Intraday.py, 6_2_Options_Positional.py (underlying index signal) |
+| Supertrend | Supertrend (three) | own rules | Three_Supertrend.py, TripleSupertrend.py, 3_SuperTrend_Day_Manual.py (empty) |
+| Supertrend | Supertrend (two) | own rules | Two_Supertrend.py, Two_Supertrend_Optimizer.py, Supertrend_Source_ATR_SL_Original.py, Supertrend_Source_ATR_SL_Refactor.py, Supertrend_Source_Fix_SL.py |
+| Supertrend | Supertrend + EMA re-entry | mirrored | weekly_supertrend_ema10_backtest.py |
+| Supertrend | Supertrend multi-timeframe | own rules | Multitime_Supertrend.py, supertrend_strategy_day_week.py |
+| Supertrend | Supertrend with filters | own rules | supertrend_heikin_ashi_with_filters.py |
+| Supertrend | ZigZag + Supertrend | own rules | Zigzag_Supertrend_Optimizer.py, Zigzag_Supertrend_Optimizer_New.py |
+
+### Fixed while porting
+
+- **ZigZag_Strategy.py**: the entry required the latest pivot to be a high at the moment price broke above it, but a
+  new low pivot almost always replaced it first, so it almost never entered.
+- **vatr_strategy.py**: the breakout level included the current bar's own high, so the close could never exceed it.
+- **Look-ahead in the originals**: the multi-timeframe scripts (the MKR scripts, Multitime_Supertrend,
+  supertrend_strategy_day_week) mapped each higher-timeframe bar onto the base bars from its start, using data that was
+  not known yet. kalman_strategy used the whole sample's volatility, and supertrend_heikin_ashi_with_filters the whole
+  sample's mean ATR. Here higher timeframes use only their last completed bar, and those statistics are trailing.
+
+### Not ported
+
+| Files | Why |
+|---|---|
+| 60Mins_Range_IronCondor_BnF.py, 60Mins_Range_IronCondor_BnF_NoSL.py, 60Mins_Range_Strangle_BnF.py, 60Mins_Range_Strangle_BnF_EQ.py, 60Mins_Range_Strangle_NFT.py, Intraday_Straddle_BnF.py, Straddle_backtext_with_CSV_Output.py | Option-selling strategies on BankNifty / Nifty option premiums. They need historical option-chain data, which Alpaca's stock bars don't provide. |
+| The option legs of 6_2_Options*.py, Options_ST.py, Options_UT_Bot.py, DI_STOCH_Min_Day_Nifty_Options.py, EMA_Min_Day_Nifty_Options.py | The index signal is ported (see the table); the option trades it drove are not. |
+| GARP_and_variations_screener.py, MCAPShopScreenerPackaged.py, MCap50ShopPackagedLIFO.py, ETFShop2025 Packaged.py | Multi-stock screeners and portfolio rotations; the app trades one symbol at a time. |
+| ETF_SIP.py, ETF_SIP_With_Profit_Booking.py, ETF_Dip_Percent.py, Claude_Analysis.py, trailing_stop_loss_day_optimization.py, swing_strategy_backtest_uptrend_trailing_stop_with_initial_sl.py | Periodic or dip investing that adds to a position in chunks; the engine holds one position at a time. |
+| RL1.py, pro_trader_rl.py | Reinforcement-learning agents that need their own training loop. |
+| auto_supertrend_prototype.py | A parameter-mapping optimiser (learns which Supertrend settings to use per regime), not a fixed strategy. |
+| Breakout_Probability.py, buy_trades_simulator.py | Analysis and simulation utilities rather than entry/exit strategies. |
+
+### Adding a strategy
+
+Create a module in `strategy_app/strategies/` with a `Strategy` subclass decorated with `@register`. It is picked up
+automatically. Give every `Param` a `help` text; it becomes the input's tooltip.
+
+```python
+from indicators import crossed_above, crossed_below, sma
+from strategies.base import Param, Signals, Strategy, register
+
+@register
+class MyStrategy(Strategy):
+    name = "My strategy"
+    category = "Moving averages"
+    source = "My_Script.py"
+    description = "Buy when close crosses above SMA; sell when it crosses below."
+    params = [Param("length", 20, "SMA length", 2, 400, 1, help="Bars in the moving average.")]
+    default_exits = {"stop": "percent", "stop_pct": 2.0}      # optional: the script's own stop / target / time exit
+
+    def generate(self, df, length):
+        m = sma(df.close, length)
+        return Signals(entry=crossed_above(df.close, m), exit=crossed_below(df.close, m), overlays={"SMA": m})
+```
+
+`Signals` can also carry `short_entry` / `short_exit`, stop-entry prices (`entry_stop`, `short_entry_stop`), and
+per-bar stop / target levels (`long_stop`, `short_stop`, `long_target`, `short_target`).
+Only use data up to bar *t* for the value at bar *t*. `tests/test_core.py` checks this for every strategy and preset.
+
+## Tests
+
+```
+python strategy_app/tests/test_core.py
+```
