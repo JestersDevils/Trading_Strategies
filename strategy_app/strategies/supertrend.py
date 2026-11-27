@@ -109,7 +109,7 @@ class TwoSupertrend(Strategy):
 class ThreeSupertrend(Strategy):
     name = "Supertrend (three)"
     category = "Supertrend"
-    source = "Three_Supertrend.py, TripleSupertrend.py, 3_SuperTrend_Day_Manual.py (empty)"
+    source = "Three_Supertrend.py, TripleSupertrend.py"
     description = "Buy when all three Supertrends are up; sell as soon as any turns down."
     native_short = True
     params = st_params([(10, 1.0), (11, 2.0), (12, 3.0)])

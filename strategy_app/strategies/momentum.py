@@ -258,7 +258,7 @@ class SqueezeMomentum(Strategy):
 class ZigZagBreakout(Strategy):
     name = "ZigZag breakout"
     category = "Breakouts"
-    source = "ZigZag_Strategy.py (entry bug fixed), zigzag_strategy.py, ZigZag_Strategy_Buy.py, zigzag_labeler.py"
+    source = "zigzag_strategy.py (non-repainting; entry bug fixed), ZigZag_Strategy_HA.py, ZigZag_Strategy_Buy.py, zigzag_labeler.py"
     description = ("Non-repainting ZigZag with threshold max(α·ATR, β·median|Δclose|). 'breakout' mode buys a close above "
                    "the last confirmed swing high. 'higher low' mode (ZigZag_Strategy_Buy) buys when a confirmed swing "
                    "low is higher than the previous one. Sell on a break below the last swing low, or optionally when a "

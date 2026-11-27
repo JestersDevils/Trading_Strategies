@@ -61,7 +61,7 @@ Every input has a tooltip (the ⓘ next to it) explaining what it does.
 
 ## Strategies
 
-These are re-implementations of each script's entry and exit rules on a shared engine, not the original scripts run
+The original scripts are in the repo's `strategies/` folder. These are re-implementations of each script's entry and exit rules on a shared engine, not the original scripts run
 as they are. Results will not match the originals' own backtests exactly (different fill model, costs and sizing).
 NSE point-based settings (candle sizes, stops in points) were converted to % of price. Where an original booked profit
 in parts (e.g. 40% / 40% / 20%), the app exits the whole position at one target.
@@ -76,7 +76,7 @@ in parts (e.g. 40% / 40% / 20%), the app exits the whole position at one target.
 | Bands & levels | Golden Ratio midpoint levels | own rules | GoldenRatio1.py |
 | Breakouts | 52-week high breakout | mirrored | 52-Week_High_Breakout.py, BOH Filter.py (the BOH filter is an option here) |
 | Breakouts | Volatility-adjusted ATR breakout (VATR) | mirrored | vatr_strategy.py, Adaptive_indicators.py |
-| Breakouts | ZigZag breakout | mirrored | ZigZag_Strategy.py (entry bug fixed), zigzag_strategy.py, ZigZag_Strategy_Buy.py, zigzag_labeler.py |
+| Breakouts | ZigZag breakout | mirrored | zigzag_strategy.py (non-repainting; entry bug fixed), ZigZag_Strategy_HA.py, ZigZag_Strategy_Buy.py, zigzag_labeler.py |
 | Combined | Bollinger + RSI + Golden Cross | own rules | New: combines Bollinger Band breakout, RSI overbought/oversold (RSI_Analysis.py) and Golden Cross (GoldenCrossStrategy.py) |
 | Intraday | Golden number breakout (intraday only) | own rules | GoldenRatio3.py |
 | Intraday | Opening range breakout (intraday only) | own rules | BankNIFTY_ORB.py |
@@ -109,7 +109,7 @@ in parts (e.g. 40% / 40% / 20%), the app exits the whole position at one target.
 | Supertrend | ML Adaptive Supertrend (k-means) | own rules | Algoalpha_Adaptive_Supertrend.py, MLAdaptiveSuperTrend.py, adaptive_supertrend_Algo.py, adaptive_supertrend_Algo_improved.py, adaptive_supertrend_Algo_stoploss.py, adaptive_supertrend_backtest.py, adaptive_supertrend_possize_full.py |
 | Supertrend | McGinley Dynamic Supertrend | mirrored | McGinley_Dynamic_Supertrend_Strategy.py, McGinley_Dynamic_Supertrend_Optimizer.py |
 | Supertrend | Supertrend (single) | own rules | One_Supertrend.py, Single_Supertrend_Strategy.py, TV_SuperTrend_5Mins.py, OHLC_Supertrend.py, OHLC_Supertrend_Position_Sizing.py, supertrend_backtest_enhanced.py, supertrend_baseline_yearly_metrics.py, supertrend_heikin_ashi_strategy_30.py, supertrend_optimization_with_risk.py, benchmark_supertrend.py, 6_2_Options.py, 6_2_Options_Intraday.py, 6_2_Options_Positional.py (underlying index signal) |
-| Supertrend | Supertrend (three) | own rules | Three_Supertrend.py, TripleSupertrend.py, 3_SuperTrend_Day_Manual.py (empty) |
+| Supertrend | Supertrend (three) | own rules | Three_Supertrend.py, TripleSupertrend.py |
 | Supertrend | Supertrend (two) | own rules | Two_Supertrend.py, Two_Supertrend_Optimizer.py, Supertrend_Source_ATR_SL_Original.py, Supertrend_Source_ATR_SL_Refactor.py, Supertrend_Source_Fix_SL.py |
 | Supertrend | Supertrend + EMA re-entry | mirrored | weekly_supertrend_ema10_backtest.py |
 | Supertrend | Supertrend multi-timeframe | own rules | Multitime_Supertrend.py, supertrend_strategy_day_week.py |
@@ -118,7 +118,7 @@ in parts (e.g. 40% / 40% / 20%), the app exits the whole position at one target.
 
 ### Fixed while porting
 
-- **ZigZag_Strategy.py**: the entry required the latest pivot to be a high at the moment price broke above it, but a
+- **zigzag_strategy.py** (non-repainting ZigZag): the entry required the latest pivot to be a high at the moment price broke above it, but a
   new low pivot almost always replaced it first, so it almost never entered.
 - **vatr_strategy.py**: the breakout level included the current bar's own high, so the close could never exceed it.
 - **Look-ahead in the originals**: the multi-timeframe scripts (the MKR scripts, Multitime_Supertrend,
