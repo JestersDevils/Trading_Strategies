@@ -6,7 +6,10 @@ Run:  streamlit run strategy_app/app.py
 from __future__ import annotations
 
 import os
+import re
+import subprocess
 import sys
+import tempfile
 from dataclasses import replace
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
@@ -18,6 +21,7 @@ import streamlit as st
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import data as alp                                        # noqa: E402
+import settings as app_settings                           # noqa: E402
 from charts import build_figure                           # noqa: E402
 from engine import Settings, backtest                     # noqa: E402
 from strategies import REGISTRY, Signals                  # noqa: E402
@@ -59,7 +63,7 @@ def cached_bars(_client, symbol, tf, start, end, feed, regular_hours):
 
 
 @st.cache_data(show_spinner=False, max_entries=24)
-def cached_signals(strategy_name: str, params_items: tuple, df: pd.DataFrame) -> Signals:
+def cached_signals(strategy_name: str, params_items: tuple, df: pd.DataFrame, version: str = "") -> Signals:
     return REGISTRY[strategy_name].run(df, **dict(params_items))
 
 
@@ -149,6 +153,8 @@ def describe_exits(ex: dict) -> str:
         parts.append(f"exit after {ex['max_bars']} bar(s){' at the close' if ex.get('time_exit_at_close') else ''}")
     if ex.get("sizing") == "risk_percent":
         parts.append(f"size to risk {ex.get('risk_percent', 1.0)}% of equity")
+    elif ex.get("percent_equity"):
+        parts.append(f"{ex['percent_equity']:g}% of equity per trade")
     return "Exit signals plus " + ", ".join(parts) + "."
 
 
@@ -196,35 +202,69 @@ def show_metrics(m: dict):
 
 
 def run_strategy(df, strategy, params, settings, sig=None):
-    sig = sig if sig is not None else cached_signals(strategy.name, tuple(sorted(params.items())), df)
+    sig = sig if sig is not None else cached_signals(strategy.name, tuple(sorted(params.items())), df, strategy.version(params))
     s = replace(settings, warmup=strategy.warmup(params))
     return sig, backtest(df, sig, s)
 
 
 # =========================================================================== sidebar
+def load_settings_into_session(force: bool = False):
+    """Fill the connection and default widgets from strategy_app/settings.toml."""
+    cfg = app_settings.load()
+    ss["settings_error"] = cfg["error"]
+    if force or "api_key" not in ss:
+        ss["api_key"] = cfg["alpaca"]["api_key"]
+        ss["api_secret"] = cfg["alpaca"]["secret_key"]
+        ss["feed"] = cfg["alpaca"]["feed"] if cfg["alpaca"]["feed"] in ("iex", "sip") else "iex"
+        ss["symbol"] = cfg["defaults"]["symbol"].upper() or "SPY"
+        ss["tf"] = cfg["defaults"]["timeframe"] if cfg["defaults"]["timeframe"] in alp.TIMEFRAMES else "1 Day"
+        ss["source"] = "Alpaca" if ss["api_key"] and ss["api_secret"] else "Demo (synthetic)"
+        if force:
+            ss["settings_msg"] = f"Reloaded {app_settings.PATH.name}."
+
+
+def save_session_to_settings():
+    path = app_settings.save(ss.get("api_key", ""), ss.get("api_secret", ""), ss.get("feed", "iex"),
+                             ss.get("symbol", "SPY"), ss.get("tf", "1 Day"))
+    ss["settings_msg"] = f"Saved to {path}."
+
+
+app_settings.ensure_file()
+load_settings_into_session()
+
 with st.sidebar:
     st.title("📈 Strategy Lab")
 
     with st.expander("Alpaca connection", expanded=not keys_ok()):
-        st.text_input("API key ID", key="api_key", type="password", value=os.environ.get("ALPACA_API_KEY", ""),
-                      help="Your Alpaca API key ID (Paper Trading > API Keys on alpaca.markets). Also read from "
-                           "the ALPACA_API_KEY environment variable.")
-        st.text_input("Secret key", key="api_secret", type="password", value=os.environ.get("ALPACA_SECRET_KEY", ""),
-                      help="The secret that goes with the key ID. Kept only in this browser session, never saved.")
+        st.text_input("API key ID", key="api_key", type="password",
+                      help="Your Alpaca API key ID (Paper Trading > API Keys on alpaca.markets). Loaded from "
+                           "strategy_app/settings.toml, or the ALPACA_API_KEY environment variable.")
+        st.text_input("Secret key", key="api_secret", type="password",
+                      help="The secret that goes with the key ID. Loaded from strategy_app/settings.toml, or the "
+                           "ALPACA_SECRET_KEY environment variable.")
         st.selectbox("Data feed", ["iex", "sip"], key="feed",
                      help="IEX: free, real-time, but only trades on the IEX exchange (lower volume). SIP: all US "
                           "exchanges; the most recent 15 minutes need a paid data plan.")
-        st.caption("Keys stay in this browser session only. Trading always uses the **paper** endpoint.")
+        b1, b2 = st.columns(2)
+        b1.button("💾 Save to settings", on_click=save_session_to_settings, width="stretch",
+                  help="Write the keys, feed, symbol and timeframe shown here to strategy_app/settings.toml "
+                       "(git-ignored, stays on this computer).")
+        b2.button("⟳ Reload settings", on_click=load_settings_into_session, kwargs={"force": True}, width="stretch",
+                  help="Re-read strategy_app/settings.toml after you edit it in a text editor.")
+        if ss.get("settings_error"):
+            st.error(ss["settings_error"])
+        if ss.get("settings_msg"):
+            st.success(ss.pop("settings_msg"))
+        st.caption(f"Settings file: `{app_settings.PATH}`. Trading always uses the **paper** endpoint.")
 
     source = st.radio("Data source", ["Alpaca", "Demo (synthetic)"], horizontal=True, key="source",
-                      index=0 if keys_ok() else 1,
                       help="Alpaca downloads real bars. Demo generates a random price series so you can try the app "
                            "without keys.")
 
     st.subheader("Market")
-    symbol = st.text_input("Symbol", value="SPY", key="symbol",
+    symbol = st.text_input("Symbol", key="symbol",
                            help="Any US stock or ETF ticker Alpaca supports, e.g. AAPL, MSFT, QQQ.").strip().upper()
-    tf = st.selectbox("Timeframe", list(alp.TIMEFRAMES), index=6, key="tf",
+    tf = st.selectbox("Timeframe", list(alp.TIMEFRAMES), key="tf",
                       help="Bar size. Signals are evaluated when each bar closes.")
     intraday = alp.is_intraday(tf)
     default_days = {"1 Min": 10, "5 Min": 60, "15 Min": 120, "30 Min": 240, "1 Hour": 365,
@@ -252,7 +292,11 @@ with st.sidebar:
         st.selectbox("Preset", ["(custom)"] + list(strategy.presets), key=f"preset::{strategy.name}",
                      on_change=apply_preset, args=(strategy,),
                      help="Parameter sets taken from the original scripts. Choosing one fills in the inputs below.")
-    params = param_widgets(strategy, st)
+    raw_params = param_widgets(strategy, st)
+    params = strategy.resolve(raw_params, symbol)
+    live_params = strategy.resolve(raw_params, symbol, live=True)
+    if strategy.status(params, symbol):
+        st.caption(strategy.status(params, symbol))
 
     st.subheader("Trading")
     dirs = list(DIRECTIONS)
@@ -339,7 +383,32 @@ def load_data() -> pd.DataFrame | None:
         return None
 
 
-tab_bt, tab_replay, tab_live, tab_data = st.tabs(["📊 Backtest", "⏯️ Replay", "🔴 Live paper", "🗂️ Data"])
+# --------------------------------------------------------------------------- model training (runs in the background)
+@st.cache_resource
+def train_job() -> dict:
+    """Shared by every page, so a refresh does not lose a running training."""
+    return {"proc": None, "log": None, "symbols": []}
+
+
+def training() -> bool:
+    proc = train_job()["proc"]
+    return proc is not None and proc.poll() is None
+
+
+def start_training(symbols: list[str]):
+    job = train_job()
+    if training():
+        return
+    job["log"] = Path(tempfile.gettempdir()) / "strategy_lab_lstm_training.log"
+    env = {**os.environ, "LSTM_API_KEY": ss.api_key, "LSTM_SECRET_KEY": ss.api_secret, "PYTHONIOENCODING": "utf-8"}
+    script = Path(__file__).resolve().parent / "train_lstm.py"
+    with open(job["log"], "w", encoding="utf-8") as f:
+        job["proc"] = subprocess.Popen([sys.executable, str(script), *symbols], stdout=f, stderr=subprocess.STDOUT, env=env)
+    job["symbols"] = symbols
+
+
+tab_bt, tab_replay, tab_live, tab_train, tab_data = st.tabs(
+    ["📊 Backtest", "⏯️ Replay", "🔴 Live paper", "🧠 Train", "🗂️ Data"])
 
 df = load_data()
 if df is not None and df.empty:
@@ -363,6 +432,8 @@ with tab_bt:
         if warm >= len(df) - 1:
             st.warning(f"This strategy needs about {warm} bars of warmup but only {len(df)} were loaded, "
                        "so it cannot trade. Extend the date range.")
+        for note in strategy.notes(df, params, symbol, ss.feed, source != "Alpaca", direction):
+            st.warning(note)
         show_metrics(res.metrics)
         fig = build_figure(df, sig, res.trades, res.equity, res.stops, intraday, title=f"{symbol} {tf}",
                            start_equity=settings.start_equity, open_trade=res.final_state["open_trade"],
@@ -478,6 +549,16 @@ with tab_live:
                    "sends orders to your **paper** account when the strategy's target position changes. Stops and "
                    "targets are checked on closed bars and acted on with market orders. Stop-entry strategies get a "
                    "real stop order for the next bar. Keep this tab open: the loop runs only while the page is open.")
+        for note in strategy.live_notes():
+            st.warning(note)
+        blocked = strategy.live_block(live_params, symbol)
+        if strategy.trainable and not blocked:
+            if tf not in ("5 Min", "15 Min", "30 Min"):
+                blocked = "Use a 5, 15 or 30 minute chart for this strategy."
+            elif not regular:
+                blocked = "Turn on 'Regular hours only' for this strategy."
+        if blocked:
+            st.error(blocked)
         c1, c2, c3, c4 = st.columns(4)
         lookback = c1.number_input("Bars of history", 100, 5000, max(500, warm + 100) if df is not None else 500, 50,
                                    key="live_lookback",
@@ -495,10 +576,12 @@ with tab_live:
             st.warning("Orders will be submitted to your Alpaca **paper** account (no real money).")
             if direction != "long":
                 st.caption("Short selling needs a margin-enabled paper account and a shortable symbol.")
-        config_key = (symbol, tf, strat_name, tuple(sorted(params.items())), direction, str(settings))
+        config_key = (symbol, tf, strat_name, tuple(sorted(live_params.items())), direction, str(settings),
+                      strategy.version(live_params))
 
         b1, b2, _ = st.columns([1, 1, 4])
         if b1.button("▶ Start" if not ss.live["running"] else "⟳ Restart", type="primary", width="stretch",
+                     disabled=bool(blocked),
                      help="Start (or restart) the polling loop with the current settings."):
             ss.live.update(running=True, last_bar=None, last_target=None, desired=None, key=config_key)
             live_log(f"Started {strat_name} on {symbol} {tf} ({DIRECTIONS[direction]})")
@@ -536,19 +619,25 @@ with tab_live:
             st.caption(clock_txt)
 
             span = alp.bar_duration(tf) * int(lookback)
-            start = datetime.now(timezone.utc) - (span * 3.2 if intraday else span * 1.6) - timedelta(days=5)
+            start = datetime.now(timezone.utc) - (span * 5.8 if intraday else span * 1.6) - timedelta(days=5)
+            anchor = strategy.live_start(live_params)
+            if anchor is not None:
+                start = anchor.to_pydatetime()
             try:
                 bars = alp.fetch_bars(alp.data_client(ss.api_key, ss.api_secret), symbol, tf, start, None,
                                       ss.feed, regular)
             except Exception as e:
                 st.error(f"Data request failed: {friendly_error(e)}")
                 return
-            bars = alp.drop_incomplete_last_bar(bars, tf).iloc[-int(lookback):]
+            bars = alp.drop_incomplete_last_bar(bars, tf)
+            if anchor is None:
+                bars = bars.iloc[-int(lookback):]
             if len(bars) < 30:
                 st.warning("Not enough closed bars yet.")
                 return
             live_settings = replace(settings, eod_flat=False)
-            s_live, r_live = run_strategy(bars, strategy, params, live_settings, sig=strategy.run(bars, **params))
+            s_live, r_live = run_strategy(bars, strategy, live_params, live_settings,
+                                          sig=strategy.run(bars, **live_params))
             fs = r_live.final_state
             target = fs["target"]
             last_bar = bars.index[-1]
@@ -608,6 +697,64 @@ with tab_live:
                 co.caption(f"Could not load orders: {friendly_error(e)}")
 
         live_view()
+
+
+# =========================================================================== train tab
+with tab_train:
+    if not strategy.trainable:
+        st.info("Training is for the LSTM. Pick Category 'Machine learning' and Strategy 'LSTM high/low'.")
+    elif source != "Alpaca" or not keys_ok():
+        st.info("Training needs Alpaca keys and the Alpaca data source (sidebar).")
+    else:
+        import lstm_model as lstm
+        st.markdown("#### Train the LSTM on any symbol")
+        st.caption("Downloads every 30-minute bar since 2016. The oldest 80% teaches the network, the next 10% tunes the "
+                   "trading rules, and the newest 10% is a fair backtest the model has never seen. Takes a few minutes "
+                   "per symbol. You can keep using the app.")
+        text = st.text_input("Symbols to train", value=symbol, key=f"train::{symbol}",
+                             help="One or more symbols, separated by commas or spaces. At least 2 years of history each.")
+        want = list(dict.fromkeys(x.upper() for x in re.split(r"[,\s]+", text) if x))
+        bad = [x for x in want if not lstm.valid_symbol(x)]
+        live_now = ss.live["running"] and ss.live["key"][0] in want and ss.live["key"][2] == strat_name
+        if bad:
+            st.error("Not valid symbols: " + ", ".join(bad))
+        if live_now:
+            st.warning("Stop live trading on this symbol before retraining its model.")
+        if st.button("🧠 Train and backtest", type="primary", disabled=bool(bad or live_now or not want or training()),
+                     help="Trains each symbol, then backtests it on unseen dates. Replaces that symbol's percent model."):
+            start_training(want)
+            st.rerun()
+
+        @st.fragment(run_every=2.0 if training() else None)
+        def train_view():
+            job = train_job()
+            if job["proc"] is None:
+                return
+            if training():
+                st.info("Training " + ", ".join(job["symbols"]) + "…")
+            elif ss.get("train_seen") != job["proc"].pid:
+                ss["train_seen"] = job["proc"].pid
+                st.rerun()                                   # whole page: the backtest picks up the new model
+            elif job["proc"].returncode:
+                st.error("At least one symbol failed. See the log.")
+            else:
+                st.success("Finished: " + ", ".join(job["symbols"]))
+            st.code(Path(job["log"]).read_text(encoding="utf-8", errors="replace")[-4000:] or "(starting)", language=None)
+
+        train_view()
+        rows = []
+        for name in lstm.available():
+            m = lstm.meta(name)
+            res_m = m.get("results", {})
+            if "test" in res_m:
+                rows.append({"Symbol": m["symbol"], "Unseen dates start after": m["tune_end"],
+                             "LSTM on new data %": res_m["test"]["return_pct"], "Trades": res_m["test"]["trades"],
+                             "No-AI guess %": res_m.get("baseline_test", {}).get("return_pct"),
+                             "Just holding %": res_m["test_buy_hold_pct"],
+                             "Tuning period % (too rosy)": res_m["tune"]["return_pct"]})
+        if rows:
+            st.markdown("**Trained models**")
+            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
 
 # =========================================================================== data tab

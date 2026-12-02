@@ -1,0 +1,16 @@
+# Strategy Lab settings. This file is git-ignored: your keys stay on this computer.
+# Edit the values between the quotes and save. Then, in the app's 'Alpaca connection' panel, press
+# 'Reload settings' (or refresh the browser page with F5).
+
+[alpaca]
+# Paper-trading keys from https://app.alpaca.markets  (Paper Trading > API Keys)
+api_key = ""
+secret_key = ""
+# "iex" (free, real-time, IEX exchange only) or "sip" (all exchanges; recent 15 min need a paid plan)
+feed = "iex"
+
+[defaults]
+# What the app opens with
+symbol = "SPY"
+# One of: 1 Min, 5 Min, 15 Min, 30 Min, 1 Hour, 4 Hour, 1 Day, 1 Week
+timeframe = "1 Day"

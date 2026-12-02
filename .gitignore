@@ -1,2 +1,9 @@
 __pycache__/
 *.pyc
+
+# Local secrets: Alpaca keys
+strategy_app/settings.toml
+
+# Old price-level LSTM models (22 MB each; recreate with import_lstm.py)
+strategy_app/models/lstm/*_60min.*
+*.part

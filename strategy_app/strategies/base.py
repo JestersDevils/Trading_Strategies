@@ -71,6 +71,8 @@ class Strategy:
     # Keys are engine Settings fields, e.g. {"stop": "percent", "stop_pct": 1.0, "max_bars": 3}.
     default_exits: dict[str, Any] = {}
     intraday_only: bool = False
+    trainable: bool = False                   # True: the app's Train tab can make a model for any symbol
+    test_params: dict[str, Any] = {}          # overrides the core tests need to get trades on made-up data
 
     def defaults(self) -> dict[str, Any]:
         return {p.name: p.default for p in self.params}
@@ -84,6 +86,34 @@ class Strategy:
         # Heuristic: 3x the longest integer lookback. Strategies with other needs override this.
         nums = [v for k, v in p.items() if isinstance(v, int) and not isinstance(v, bool) and "time" not in k]
         return int(min(max(nums, default=20), 400) * 3) + 5
+
+    def notes(self, df, p, symbol="", feed="", demo=False, direction="both") -> list[str]:
+        """Warnings to show above the backtest for this data and these inputs."""
+        return []
+
+    def resolve(self, p: dict[str, Any], symbol: str = "", live: bool = False) -> dict[str, Any]:
+        """Final parameters for this symbol (e.g. which trained model to use)."""
+        return p
+
+    def status(self, p: dict[str, Any], symbol: str = "") -> str:
+        """One line shown under the inputs."""
+        return ""
+
+    def version(self, p: dict[str, Any]) -> str:
+        """Changes when files the signals depend on change, so cached results are dropped."""
+        return ""
+
+    def live_start(self, p: dict[str, Any]):
+        """Fixed first date (Timestamp) of live history, or None to use the last N bars."""
+        return None
+
+    def live_block(self, p: dict[str, Any], symbol: str = "") -> str:
+        """Reason live trading can't start, or an empty string."""
+        return ""
+
+    def live_notes(self) -> list[str]:
+        """Extra warnings for the live tab."""
+        return []
 
     def generate(self, df: pd.DataFrame, **p) -> Signals:
         raise NotImplementedError

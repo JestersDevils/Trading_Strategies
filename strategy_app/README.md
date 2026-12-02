@@ -11,8 +11,15 @@ strategy_app\run_app.bat            (or, from the repo root: python -m streamlit
 ```
 
 It opens at http://localhost:8501 and is only reachable from this computer (`.streamlit/config.toml`).
-Paste your Alpaca key ID and secret in the sidebar, or set `ALPACA_API_KEY` / `ALPACA_SECRET_KEY`.
-Keys live only in the browser session. To try it without keys, pick **Demo (synthetic)** as the data source.
+To try it without keys, pick **Demo (synthetic)** as the data source.
+
+## Alpaca keys: `settings.toml`
+
+Put your Alpaca paper-trading keys in `strategy_app/settings.toml` (created on first run from
+`settings.example.toml`). It also sets the default feed, symbol and timeframe. The file is git-ignored, so the keys
+are never committed. After editing it, press **⟳ Reload settings** in the sidebar's *Alpaca connection* panel, or
+refresh the page. You can also type keys in the sidebar and press **💾 Save to settings**. If the file leaves the
+keys blank, the `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` environment variables are used.
 Every input has a tooltip (the ⓘ next to it) explaining what it does.
 
 ## Tabs
@@ -26,7 +33,7 @@ Every input has a tooltip (the ⓘ next to it) explaining what it does.
 
 ## Sidebar
 
-- **Category / Strategy**: 47 strategies in 12 families. The caption under each says what it does and which scripts it came from.
+- **Category / Strategy**: 48 strategies in 12 families. The caption under each says what it does and which scripts it came from.
 - **Preset**: parameter sets taken from the original scripts, where a family had several.
 - **Direction**: long only, short only, or long & short (reversing). Strategies with their own short rules use them;
   the rest open a short on their exit signal and cover on their entry signal ("mirrored" below).
@@ -85,6 +92,7 @@ in parts (e.g. 40% / 40% / 20%), the app exits the whole position at one target.
 | Kernel regression | Nadaraya-Watson + Supertrend | own rules | Nadaraya-Watson-Supertrend.py, Nadaraya_Watson_Live_Realistic_Backtest.py |
 | Kernel regression | Supertrend + kernel regression | own rules | Signal_Supertrend_Gaussian.py, Two_Supertrend_Gaussian_Enhanced.py, Two_Supertrend_Improved.py |
 | Kernel regression | UT Bot | own rules | LinReg_UT_Bot.py, Options_UT_Bot.py and Options_ST.py (underlying index signal; option legs not ported) |
+| Machine learning | LSTM high/low (intraday only) | own rules | Old LTSM/Summer23QuantProduct (common/model.py, features.py, strategy.py and saved models); percent models are new |
 | Machine learning | ML classifier (walk-forward) | own rules | KNN_Hour_Min.py, KNN_ST_Hour_Min.py, MACD_KNN.py, ML_Ensemble_15.py, ML_Ensemble_D.py, ensemble_daily.py, ensemble_intraday.py, stacking_rf_xgb.py, stacking_supertrend_full.py, walkforward_stacked_*.py |
 | Moving averages | 3-EMA crossover | own rules | 3-EMA-Crossover.py |
 | Moving averages | DMI + EMA trend | own rules | DMI_EMA_Strategy.py |
@@ -115,6 +123,24 @@ in parts (e.g. 40% / 40% / 20%), the app exits the whole position at one target.
 | Supertrend | Supertrend multi-timeframe | own rules | Multitime_Supertrend.py, supertrend_strategy_day_week.py |
 | Supertrend | Supertrend with filters | own rules | supertrend_heikin_ashi_with_filters.py |
 | Supertrend | ZigZag + Supertrend | own rules | Zigzag_Supertrend_Optimizer.py, Zigzag_Supertrend_Optimizer_New.py |
+
+### LSTM high/low
+
+Use a 5, 15 or 30 minute chart of the stock the model was trained on. The app builds the hourly bars itself.
+Models are in `models/lstm/`:
+
+- **Percent models** (NVDA, SPY; new): predict moves in %, so they work at any price. On new data their tuned rules
+  **lost money**: NVDA -28.0% (holding: -18.8%), SPY -2.1% (holding: +1.1%). Treat them as an experiment.
+- **Old models** (NVDA, SPY): copied from `Old LTSM/Summer23QuantProduct`. They predict exact prices, are stuck at old
+  price levels, and made no trades on new data. Copy retrained ones with `import_lstm.py`.
+
+**Any symbol:** type it in the sidebar, then use the **Train** tab (or `python strategy_app/train_lstm.py AAPL MSFT`).
+It needs about 2 years of history. Results on unseen dates are shown after training. No restart is needed.
+
+**Backtest:** by default it only trades dates the model has never seen.
+
+**Live paper:** use a 5, 15 or 30 minute chart with regular hours on. The page must stay open: the stop is not an order at
+Alpaca. After a restart turn on "Sync position on start".
 
 ### Fixed while porting
 

@@ -46,8 +46,8 @@ def test_every_strategy_runs_and_trades():
     daily, intra = bars(2000), bars(3000, intraday=True)
     for name, strat in REGISTRY.items():
         df = intra if strat.intraday_only else daily
-        p = strat.defaults()
-        sig = strat.run(df)
+        p = {**strat.defaults(), **strat.test_params}
+        sig = strat.run(df, **p)
         res = backtest(df, sig, settings_for(strat, p))
         assert len(sig.entry) == len(df), name
         assert res.equity.notna().all(), name
@@ -72,6 +72,8 @@ def test_no_lookahead():
     cases = [(bars(900), 600), (bars(1600, intraday=True), 1100)]
     for name, strat in REGISTRY.items():
         param_sets = [strat.defaults()] + [{**strat.defaults(), **v} for v in strat.presets.values()]
+        if strat.test_params:
+            param_sets.append({**strat.defaults(), **strat.test_params})
         for p in param_sets:
             for full, cut in cases:
                 if strat.intraday_only and full.index[1] - full.index[0] > pd.Timedelta(hours=1):
@@ -167,6 +169,17 @@ def test_zigzag_fix_produces_entries():
     df = bars(2000, seed=0)
     sig = REGISTRY["ZigZag breakout"].run(df)
     assert sig.entry.sum() > 10
+
+
+def test_no_keys_in_committed_settings():
+    """Real keys belong only in settings.toml, which git ignores."""
+    import settings
+    text = settings.TEMPLATE
+    assert 'api_key = "{api_key}"' in text and 'secret_key = "{secret_key}"' in text
+    example = (Path(settings.__file__).parent / "settings.example.toml").read_text(encoding="utf-8")
+    assert 'api_key = ""' in example and 'secret_key = ""' in example
+    ignored = (Path(settings.__file__).parents[1] / ".gitignore").read_text(encoding="utf-8")
+    assert "strategy_app/settings.toml" in ignored
 
 
 if __name__ == "__main__":
