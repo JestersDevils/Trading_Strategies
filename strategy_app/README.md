@@ -33,7 +33,7 @@ Every input has a tooltip (the ⓘ next to it) explaining what it does.
 
 ## Sidebar
 
-- **Category / Strategy**: 48 strategies in 12 families. The caption under each says what it does and which scripts it came from.
+- **Category / Strategy**: 49 strategies in 13 families. The caption under each says what it does and which scripts it came from.
 - **Preset**: parameter sets taken from the original scripts, where a family had several.
 - **Direction**: long only, short only, or long & short (reversing). Strategies with their own short rules use them;
   the rest open a short on their exit signal and cover on their entry signal ("mirrored" below).
@@ -112,6 +112,7 @@ in parts (e.g. 40% / 40% / 20%), the app exits the whole position at one target.
 | RSI & oscillators | StochRSI cross | own rules | ADX_StochRSI.py, StochRSI_DMI.py |
 | RSI & oscillators | StochRSI daily + DMI | own rules | STRSI_ADX_New.py, DI_STOCH_Min_Day_Nifty_Options.py (underlying signal) |
 | Renko | Renko bricks | own rules | renko_brick.py, renko_heikinashi_strategy.py, Renko_HA_Supertrend_Swing_Exit_Experiment.py |
+| Statistical | Brownian motion | trailing volatility stop, optional time limit | New, not in the original scripts |
 | Supertrend | Heikin-Ashi Supertrend pullback | own rules | HA_Supertrend_Pullback_Swing_Strategy.py |
 | Supertrend | Kernel-ATR Supertrend | own rules | Kernel_Smoothed_Supertrend_Original.py, Adaptive_Bandwidth_Supertrend.py |
 | Supertrend | ML Adaptive Supertrend (k-means) | own rules | Algoalpha_Adaptive_Supertrend.py, MLAdaptiveSuperTrend.py, adaptive_supertrend_Algo.py, adaptive_supertrend_Algo_improved.py, adaptive_supertrend_Algo_stoploss.py, adaptive_supertrend_backtest.py, adaptive_supertrend_possize_full.py |
