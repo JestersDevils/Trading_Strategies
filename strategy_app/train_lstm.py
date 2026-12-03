@@ -34,6 +34,7 @@ def load(symbol, csv):
     else:
         import data
         import settings
+        import store
         k = settings.load()["alpaca"]
         key = os.environ.get("LSTM_API_KEY") or k["api_key"]          # set by the app's Train tab
         secret = os.environ.get("LSTM_SECRET_KEY") or k["secret_key"]
@@ -41,8 +42,8 @@ def load(symbol, csv):
             raise ValueError("no Alpaca keys found. Add them in the app or in strategy_app/settings.toml")
         print(f"{symbol}: downloading 30-minute bars from Alpaca...", flush=True)
         end = datetime.now(timezone.utc) - timedelta(minutes=16)      # free plans can't see newer SIP data
-        df = data.fetch_bars(data.data_client(key, secret), symbol, "30 Min",
-                             datetime(2016, 1, 1, tzinfo=timezone.utc), end, "sip", True)
+        df = store.get_bars(data.data_client(key, secret), symbol, "30 Min",
+                            datetime(2016, 1, 1, tzinfo=timezone.utc), end, "sip", True)
         if df.empty:
             raise ValueError("Alpaca has no bars for this symbol")
         df = data.drop_incomplete_last_bar(df, "30 Min", end)

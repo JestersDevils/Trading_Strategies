@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import combine as cb                                      # noqa: E402
 import data as alp                                        # noqa: E402
+import store                                              # noqa: E402
 import settings as app_settings                           # noqa: E402
 from charts import build_figure                           # noqa: E402
 from engine import Settings, backtest                     # noqa: E402
@@ -60,7 +61,7 @@ def synthetic_bars(tf: str, start: date, end: date, seed: int = 7) -> pd.DataFra
 
 @st.cache_data(ttl=3600, show_spinner=False, max_entries=32)
 def cached_bars(_client, symbol, tf, start, end, feed, regular_hours):
-    return alp.fetch_bars(_client, symbol, tf, start, end, feed, regular_hours)
+    return store.get_bars(_client, symbol, tf, start, end, feed, regular_hours)
 
 
 @st.cache_data(show_spinner=False, max_entries=24)
@@ -828,3 +829,21 @@ with tab_data:
             if st.button("Clear download cache", help="Force the next run to download fresh bars from Alpaca."):
                 cached_bars.clear()
                 st.rerun()
+    st.markdown("**Stored market data (Postgres)**")
+    if not store.enabled():
+        st.caption("Off. Set enabled = true under [database] in settings.toml to turn it on.")
+    else:
+        try:
+            saved = store.summary()
+            if store.last_error:
+                st.warning(f"The last download did not use the database: {store.last_error}")
+            st.caption(f"{saved['Bars'].sum():,} bars stored. Each bar is downloaded once, then read from the database.")
+            st.dataframe(saved, width="stretch", hide_index=True)
+            if st.button(f"Delete stored {symbol} data", help="Removes this symbol from the database. It is downloaded "
+                                                             "again the next time you need it."):
+                store.delete(symbol)
+                cached_bars.clear()
+                st.rerun()
+        except Exception as e:                               # database stopped or not set up
+            st.warning("The database is not available, so the app downloads from Alpaca each time. "
+                       f"{str(e).strip().splitlines()[0][:200]}")

@@ -1,6 +1,6 @@
 """Alpaca market data and paper-trading helpers (alpaca-py).
 
-Keys are only ever passed in from the app's session; nothing is written to disk.
+Keys are only ever passed in from the app's session; this module writes nothing to disk.
 """
 from __future__ import annotations
 
@@ -73,7 +73,11 @@ def fetch_bars(client: StockHistoricalDataClient, symbol: str, tf_label: str,
     df = raw[["open", "high", "low", "close", "volume"]].astype(float)
     df.index = pd.to_datetime(df.index, utc=True).tz_convert(NY)
     df = df[~df.index.duplicated(keep="last")].sort_index()
-    if regular_hours and is_intraday(tf_label):
+    return regular_only(df, tf_label) if regular_hours else df
+
+
+def regular_only(df: pd.DataFrame, tf_label: str) -> pd.DataFrame:
+    if len(df) and is_intraday(tf_label):
         # Keep bars whose interval overlaps 9:30-16:00 ET (hourly bars are labelled 9:00, 10:00, ...).
         t = df.index.hour * 60 + df.index.minute
         dur = bar_duration(tf_label).total_seconds() / 60
