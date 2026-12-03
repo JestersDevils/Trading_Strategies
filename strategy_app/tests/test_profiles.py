@@ -172,6 +172,147 @@ def test_every_strategy_reloads_exactly_and_has_its_own_file():
             assert profiles.clean(stored, p.default, p.choices, **lim) == p.default, (s.name, p.name)
 
 
+def edit(name, **changes):
+    path = profiles.path_for(name)
+    d = json.loads(path.read_text(encoding="utf-8"))
+    d["settings"].update({k.replace("__", "::"): v for k, v in changes.items()})
+    path.write_text(json.dumps(d), encoding="utf-8")
+
+
+def test_file_edits_are_picked_up_while_running():
+    with Lab() as lab:
+        at = lab.app()
+        s = current(at)
+        path = profiles.path_for(s.name)
+        edit(s.name, risk__slippage=6, symbol="MSFT", combo_window=9, api_key="X", live_place=True)
+        ok(at.run())
+        assert w(at, "risk::slippage").value == 6.0 and w(at, "symbol").value == "MSFT"
+        assert "live_place" not in at.session_state or not at.session_state["live_place"]
+        assert at.session_state["api_key"] == ""
+        edit(s.name, risk__slippage=500, risk__pct=40)                # one bad value, one good
+        ok(at.run())
+        assert w(at, "risk::slippage").value == 6.0 and w(at, "risk::pct").value == 40
+        assert any("slippage" in x.value for x in at.warning)
+        good = path.read_text(encoding="utf-8")
+        path.write_text(good[:60], encoding="utf-8")                  # half saved
+        ok(at.run())
+        assert w(at, "risk::pct").value == 40 and any("has a mistake" in x.value for x in at.warning)
+        assert path.read_text(encoding="utf-8") == good[:60], "the half-saved file is left for the user to finish"
+        put(at, "risk::pct", 55)                                      # a change on screen still saves everything
+        assert lab.saved(s.name)["risk::pct"] == 55 and lab.saved(s.name)["symbol"] == "MSFT"
+        edit(s.name, risk__pct=60, risk__stop_len=20)
+        put(at, "risk::pct", 70)                                      # same setting changed in both places
+        assert w(at, "risk::pct").value == 70 and w(at, "risk::stop_len").value == 20
+        assert lab.saved(s.name)["risk::pct"] == 70 and lab.saved(s.name)["risk::stop_len"] == 20
+        edit(s.name, end="2024-01-05")
+        ok(at.run())
+        assert w(at, "end").value == date(2024, 1, 5)
+        two = lab.app()                                               # two windows settle on the same values
+        put(two, "risk::pct", 33)
+        ok(at.run())
+        ok(two.run())
+        assert w(at, "risk::pct").value == w(two, "risk::pct").value == 33
+
+
+def test_key_file_edits_are_picked_up():
+    with Lab() as lab, tempfile.TemporaryDirectory() as d:
+        lab.p.stop()
+        with mock.patch.object(settings, "PATH", Path(d) / "settings.toml"), mock.patch.dict("os.environ", clear=False) as env:
+            env.pop("ALPACA_API_KEY", None), env.pop("ALPACA_SECRET_KEY", None)
+            settings.ensure_file()
+            at = lab.app()
+            put(at, "source", "Demo (synthetic)")
+            text = settings.PATH.read_text(encoding="utf-8")
+            settings.PATH.write_text(text.replace('api_key = ""', 'api_key = "NEW"'), encoding="utf-8-sig")
+            ok(at.run())
+            assert w(at, "api_key").value == "NEW"
+            settings.PATH.write_text("api_key = ", encoding="utf-8")
+            ok(at.run())
+            assert w(at, "api_key").value == "NEW", "a broken file must not wipe the keys"
+        lab.p.start()
+
+
+def test_live_rules():
+    import pandas as pd
+    from live import on_new_bar as f
+    W = lambda *v: pd.Series(v, index=range(len(v)))
+    assert f(None, 0, 1, 1, W(0, 0, 1), False) == 1                   # unchanged settings: act on a new signal
+    assert f(1, 1, 1, 1, W(0, 1, 1), False) == 1
+    assert f(None, 0, 1, 1, W(1, 1, 1), True) is None                 # an edit alone never opens a trade
+    assert f(0, 0, 1, 1, W(1, 1, 1), True) == 0
+    assert f(0, 0, 1, 1, W(0, 0, 1), True) == 1                       # a fresh signal does
+    assert f(1, 1, 1, 0, W(0, 0, 0), True) == 0                       # new settings would not hold it: close
+    assert f(1, 1, 1, -1, W(-1, -1, -1), True) == 0                   # close, but don't reverse on an edit
+    assert f(1, 1, 1, 1, W(1, 1, 1), True) == 1
+    assert f(None, 0, 1, 1, W(0, 0, 1, 1), True) == 1                 # signal on a bar missed between checks
+
+
+def test_live_trading_takes_new_settings_at_the_next_bar():
+    """The whole live loop against a pretend Alpaca. Nothing is sent anywhere."""
+    import numpy as np
+    import pandas as pd
+    import data as alp
+    from strategies import Signals
+    ix = pd.bdate_range("2024-01-01", periods=300, tz="America/New_York")
+    px = pd.Series(100.0, index=ix)
+    every = pd.DataFrame({"open": px, "high": px + 1, "low": px - 1, "close": px, "volume": 1.0})
+    st = {"n": 200, "held": 0.0, "orders": [], "fail": False}
+
+    def market(tc, sym, qty, side):
+        st["orders"].append((side, qty))
+        st["held"] += qty if side == "buy" else -qty
+        return mock.Mock(status="filled")
+    fakes = dict(data_client=lambda *a: None, trading_client=lambda *a: None, market_is_open=lambda tc: (True, ""),
+                 account_summary=lambda tc: {"Equity": 1.0, "Buying power": 1.0}, position_qty=lambda tc, s: st["held"],
+                 fetch_bars=lambda *a, **k: every.iloc[:st["n"]], drop_incomplete_last_bar=lambda b, tf: b,
+                 open_orders=lambda *a, **k: [], submit_market=market, cancel_order=lambda *a: None,
+                 recent_orders=lambda *a, **k: pd.DataFrame())
+    with Lab() as lab, mock.patch.multiple(alp, **fakes):
+        at = lab.app()
+        s = current(at)
+        p = number_param(s)
+        key, base = f"p::{s.name}::{p.name}", p.default
+
+        def run(self, df, **kw):
+            """Default input: buy at bar 204. Input + 1: never in a trade. Input - or + 2: buys at bar 150."""
+            on = {base: [204], base + 1: [], base + 2: [150]}[kw[p.name]]
+            e = pd.Series(np.isin(np.arange(len(df)), on), index=df.index)
+            return Signals(entry=e, exit=e & False)
+        with mock.patch.object(type(s), "run", run), mock.patch.object(type(s), "warmup", lambda *a: 5),                 mock.patch.object(type(s), "version", lambda *a: "v"):
+            at.session_state["api_key"] = at.session_state["api_secret"] = "pretend"
+            put(at, "source", "Alpaca")
+            put(at, "live_lookback", 300)
+            put(at, "live_place", True)
+            next(b for b in at.button if b.label == "▶ Start").click()
+            ok(at.run())
+            assert at.session_state["live"]["running"] and not st["orders"]
+
+            def bar(n):
+                st["n"] = n
+                ok(at.run())
+            edit(s.name, **{key.replace("::", "__"): base + 2})       # would already be long: an edit must not buy
+            ok(at.run())
+            assert any("waiting" in x.value for x in at.info)
+            bar(201)
+            assert not st["orders"] and not any("waiting" in x.value for x in at.info)
+            put(at, key, base)                                        # back, changed on screen this time
+            bar(202)
+            put(at, "live_qty", 25)                                   # order size counts at once
+            bar(205)
+            assert st["orders"] == [("buy", 25)], st["orders"]
+            put(at, key, base + 1)                                    # these settings would not hold the trade
+            assert len(st["orders"]) == 1, "nothing happens before the bar closes"
+            put(at, key, base)
+            bar(206)
+            assert len(st["orders"]) == 1, "changed back in time: nothing happens"
+            put(at, key, base + 1)
+            bar(207)
+            assert st["orders"][1:] == [("sell", 25)], st["orders"]
+            put(at, "symbol", "AAPL")
+            bar(208)
+            assert any("paused" in x.value for x in at.warning) and len(st["orders"]) == 2
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

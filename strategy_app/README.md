@@ -17,8 +17,7 @@ To try it without keys, pick **Demo (synthetic)** as the data source.
 
 Put your Alpaca paper-trading keys in `strategy_app/settings.toml` (created on first run from
 `settings.example.toml`). It also sets the default feed, symbol and timeframe. The file is git-ignored, so the keys
-are never committed. After editing it, press **⟳ Reload settings** in the sidebar's *Alpaca connection* panel, or
-refresh the page. You can also type keys in the sidebar and press **💾 Save to settings**. If the file leaves the
+are never committed. The app picks up edits within a few seconds. You can also type keys in the sidebar and press **💾 Save to settings**. If the file leaves the
 keys blank, the `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` environment variables are used.
 Every input has a tooltip (the ⓘ next to it) explaining what it does.
 
@@ -47,12 +46,18 @@ Every input has a tooltip (the ⓘ next to it) explaining what it does.
 
 Every choice is saved automatically and comes back when you switch strategies or restart the app. Each strategy, and each
 combined pair, has its own file in `strategy_app/strategy_settings/` (git-ignored). A file holds the inputs, preset, symbol,
-timeframe, dates, direction, risk and exits, replay speed and live order size. `_last_used.json` remembers which strategy was
+timeframe, dates, direction, risk and exits, replay speed and live order size. `last_used.json` remembers which strategy was
 open. A strategy you have not opened before starts with the symbol and dates on screen. Dates you have not changed follow
-today. To edit a file by hand, close the app first. **↺ Reset this strategy's settings** goes back to the defaults.
+today. You can edit a file while the app is running: it picks the change up about 2 seconds after you save. A value that can't
+be used is ignored and shown as a warning. **↺ Reset this strategy's settings** goes back to the defaults.
 
 Never saved here: Alpaca keys (they stay in `settings.toml`), and the **Place orders** and **Sync position** switches, which
 always start off.
+
+Live trading also takes in new settings without a restart. They start when the next bar closes, so half-finished edits never
+trade. A change of settings alone never opens a trade. If the new settings would not hold the current trade, it is closed. Order
+size and check interval change at once. Changing the symbol, timeframe, strategy, model or Alpaca key pauses live trading until
+you press Restart. Edits to the keys or feed in `settings.toml` are picked up the same way.
 
 ## How trades are simulated
 

@@ -59,12 +59,12 @@ def load() -> dict:
     error = None
     if PATH.exists():
         try:
-            parsed = tomllib.loads(PATH.read_text(encoding="utf-8"))
+            parsed = tomllib.loads(PATH.read_text(encoding="utf-8-sig"))
             for section, vals in DEFAULTS.items():
                 for key in vals:
                     if key in parsed.get(section, {}):
                         data[section][key] = str(parsed[section][key]).strip()
-        except tomllib.TOMLDecodeError as e:
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError, OSError) as e:
             error = f"Could not read {PATH.name}: {e}"
     if not data["alpaca"]["api_key"]:
         data["alpaca"]["api_key"] = os.environ.get("ALPACA_API_KEY", "")

@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import replace
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
@@ -22,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import combine as cb                                      # noqa: E402
 import data as alp                                        # noqa: E402
+import live as live_rules                                 # noqa: E402
 import profiles                                           # noqa: E402
 import store                                              # noqa: E402
 import settings as app_settings                           # noqa: E402
@@ -214,7 +216,19 @@ def run_strategy(df, strategy, params, settings, sig=None):
 # =========================================================================== sidebar
 def load_settings_into_session(force: bool = False):
     """Fill the connection and default widgets from strategy_app/settings.toml."""
+    when = profiles.stamp(app_settings.PATH)
     cfg = app_settings.load()
+    if not force and "api_key" in ss and ss.get("toml_stamp") != when:      # the file was edited while the app is running
+        if not cfg["error"]:
+            old = ss.get("toml_alpaca", {})
+            for name, key in (("api_key", "api_key"), ("secret_key", "api_secret"), ("feed", "feed")):
+                new = cfg["alpaca"][name]
+                if new and new != old.get(name) and (name != "feed" or new in ("iex", "sip")):
+                    ss[key] = new
+            ss["settings_msg"] = f"Picked up the changes in {app_settings.PATH.name}."
+    ss["toml_stamp"] = when
+    if not cfg["error"]:
+        ss["toml_alpaca"] = dict(cfg["alpaca"])
     ss["settings_error"] = cfg["error"]
     if force or "api_key" not in ss:
         ss["api_key"] = cfg["alpaca"]["api_key"]
@@ -231,6 +245,7 @@ def load_settings_into_session(force: bool = False):
 def save_session_to_settings():
     path = app_settings.save(ss.get("api_key", ""), ss.get("api_secret", ""), ss.get("feed", "iex"),
                              ss.get("symbol", "SPY"), ss.get("tf", "1 Day"))
+    ss["toml_stamp"] = profiles.stamp(path)
     ss["settings_msg"] = f"Saved to {path}."
 
 
@@ -458,9 +473,20 @@ with st.sidebar:
                                help="Close any position at the last bar of each session; no overnight holding.")
 
     prof.flush()
+    @st.fragment(run_every=2.0)
+    def watch_files():
+        """Every 2 seconds: if a settings file was edited, refresh the page with the new values."""
+        edited = prof.changed_on_disk() or profiles.stamp(app_settings.PATH) != ss.get("toml_stamp")
+        if edited and time.time() - ss.get("watch_at", 0) > 1.5:      # never refresh in a tight loop
+            ss["watch_at"] = time.time()
+            st.rerun(scope="app")
+
+    watch_files()
     st.caption(f"💾 Saved automatically in `strategy_settings/{profiles.path_for(strategy.name).name}`")
     st.button("↺ Reset this strategy's settings", on_click=prof.reset, width="stretch",
               help="Go back to the defaults for this strategy. Symbol, timeframe and dates stay as they are.")
+    if prof.problem:
+        st.warning(prof.problem)
     if profiles.last_error:
         st.warning(profiles.last_error)
         profiles.last_error = ""
@@ -706,21 +732,27 @@ with tab_live:
             st.warning("Orders will be submitted to your Alpaca **paper** account (no real money).")
             if direction != "long":
                 st.caption("Short selling needs a margin-enabled paper account and a shortable symbol.")
-        config_key = (symbol, tf, strat_name, tuple(sorted(live_params.items())), direction, str(settings),
-                      strategy.version(live_params))
+        # Changing any of these pauses the loop; the open trade may belong to something else.
+        config_key = (symbol, tf, strat_name, strategy.version(live_params), ss.api_key)
+        # Changing any of these is picked up at the next closed bar.
+        detail_key = (tuple(sorted(live_params.items())), direction, str(settings), ss.feed, regular, int(lookback))
 
         b1, b2, _ = st.columns([1, 1, 4])
         if b1.button("▶ Start" if not ss.live["running"] else "⟳ Restart", type="primary", width="stretch",
                      disabled=bool(blocked),
                      help="Start (or restart) the polling loop with the current settings."):
-            ss.live.update(running=True, last_bar=None, last_target=None, desired=None, key=config_key)
+            ss.live.update(running=True, last_bar=None, last_target=None, desired=None, key=config_key, detail=detail_key)
             live_log(f"Started {strat_name} on {symbol} {tf} ({DIRECTIONS[direction]})")
         if b2.button("■ Stop", width="stretch", disabled=not ss.live["running"],
                      help="Stop polling. Open paper positions are left as they are."):
             ss.live["running"] = False
             live_log("Stopped")
-        if ss.live["running"] and ss.live["key"] != config_key:
-            st.warning("Settings changed since Start. Press Restart to apply them.")
+        if ss.live["running"]:
+            if ss.live["key"] != config_key:
+                st.warning("Live trading is paused: the symbol, timeframe, strategy, model or Alpaca key changed. "
+                           "Press Restart to trade the new one, or change it back.")
+            elif blocked:
+                st.warning("Live trading is paused until the problem above is fixed.")
 
         @st.fragment(run_every=float(refresh) if ss.live["running"] else None)
         def live_view():
@@ -772,8 +804,9 @@ with tab_live:
             target = fs["target"]
             last_bar = bars.index[-1]
 
-            if lv["running"] and lv["key"] == config_key:
+            if lv["running"] and lv["key"] == config_key and not blocked:
                 try:
+                    changed = lv["detail"] != detail_key
                     new_bar = last_bar != lv["last_bar"]
                     if lv["last_bar"] is None:
                         live_log(f"First evaluation on bar {last_bar:%Y-%m-%d %H:%M}: strategy is "
@@ -781,9 +814,19 @@ with tab_live:
                         lv["desired"] = target if sync else None
                     elif new_bar:
                         live_log(f"New bar {last_bar:%Y-%m-%d %H:%M} close {bars.close.iloc[-1]:.2f}")
-                        if target != lv["last_target"]:
-                            live_log(f"SIGNAL → { {1: 'LONG', -1: 'SHORT', 0: 'FLAT'}[target] }")
-                            lv["desired"] = target
+                        want = live_rules.on_new_bar(lv["desired"], lv["last_target"], lv["last_bar"], target,
+                                                     r_live.wanted, changed)
+                        if changed:
+                            live_log("New settings are now in use")
+                        if want != lv["desired"]:
+                            live_log(f"SIGNAL → { {1: 'LONG', -1: 'SHORT', 0: 'FLAT'}[want] }")
+                        lv["desired"] = want
+                    if new_bar:
+                        lv["detail"], changed = detail_key, False
+                    if changed and place and lv.get("stop_order_id"):
+                        alp.cancel_order(tc, lv["stop_order_id"])      # it was made with the old settings
+                        lv["stop_order_id"] = None
+                        live_log("Cancelled the waiting stop order: settings changed")
                     if new_bar and place:
                         # cancel last bar's unfilled stop-entry order, place a new one if the strategy wants it
                         if lv.get("stop_order_id"):
@@ -795,12 +838,17 @@ with tab_live:
                             o = alp.submit_stop(tc, symbol, order_qty, side, round(float(so[1]), 2))
                             lv["stop_order_id"] = str(o.id)
                             live_log(f"ORDER {side} stop {order_qty} @ {so[1]:.2f} for the next bar")
-                    if place and lv["desired"] is not None:
+                    # While new settings wait for the bar to close, only closing is allowed.
+                    if place and lv["desired"] is not None and not (changed and held == 0):
                         reconcile(tc, lv["desired"], order_qty)
-                    lv["last_bar"], lv["last_target"] = last_bar, target
+                    lv["last_bar"] = last_bar
+                    if not changed:                          # waiting settings must not count as a signal
+                        lv["last_target"] = target
                 except Exception as e:
                     live_log(f"ERROR {friendly_error(e)}")
 
+            if lv["running"] and lv["key"] == config_key and not blocked and lv["detail"] != detail_key:
+                st.info("New settings are waiting. Live trading uses them when the next bar closes.")
             tgt_txt = {1: "🟢 LONG", -1: "🔴 SHORT", 0: "⚪ FLAT"}[target]
             extra = f" · pending stop order @ {fs['stop_order'][1]:.2f}" if fs["stop_order"] else ""
             st.markdown(f"**Strategy target:** {tgt_txt}{extra} · last closed bar {last_bar:%Y-%m-%d %H:%M} ET · "

@@ -1,6 +1,6 @@
 """Saves what is chosen in the app, so it is still there next time.
 
-One readable JSON file per strategy (and per combined pair) in strategy_app/strategy_settings/, plus _last_used.json, which
+One readable JSON file per strategy (and per combined pair) in strategy_app/strategy_settings/, plus last_used.json, which
 remembers which strategy was open. Alpaca keys are never written here: they stay in settings.toml.
 """
 from __future__ import annotations
@@ -24,14 +24,27 @@ def path_for(name: str) -> Path:
     return FOLDER / f"{slug}.json"
 
 
+def stamp(path: Path):
+    """Changes whenever the file is saved."""
+    try:
+        s = path.stat()
+        return s.st_mtime_ns, s.st_size
+    except OSError:
+        return None
+
+
+def parse(path: Path) -> dict:
+    values = json.loads(path.read_text(encoding="utf-8-sig"))["settings"]
+    if not isinstance(values, dict):
+        raise ValueError("settings must be a list of names and values")
+    return values
+
+
 def read(path: Path) -> dict:
     """Saved values, or {} if there is no usable file. A damaged file is kept aside as .broken."""
     global last_error
     try:
-        values = json.loads(path.read_text(encoding="utf-8"))["settings"]
-        if not isinstance(values, dict):
-            raise ValueError("settings must be a list of names and values")
-        return values
+        return parse(path)
     except FileNotFoundError:
         return {}
     except (ValueError, KeyError, TypeError) as e:
@@ -45,10 +58,10 @@ def read(path: Path) -> dict:
     return {}
 
 
-def update(path: Path, name: str, changes: dict, drop=()) -> None:
+def update(path: Path, name: str, changes: dict, drop=(), base=None) -> None:
     """Change only these values, so two browser tabs don't undo each other. The file is replaced in one step."""
     global last_error
-    values = {**read(path), **{k: encode(v) for k, v in changes.items() if k not in NEVER}}
+    values = {**(read(path) or base or {}), **{k: encode(v) for k, v in changes.items() if k not in NEVER}}
     for k in drop:
         values.pop(k, None)
     tmp = path.with_name(f"{path.stem}.{uuid.uuid4().hex}.tmp")
@@ -107,19 +120,64 @@ class Profile:
 
     def __init__(self, state, slot: str, carry=()):
         self.ss, self.slot, self.carry = state, slot, set(carry)
-        self.mem = state.setdefault(f"profile::{slot}", {"name": None, "values": {}, "seen": {}})
+        self.mem = state.setdefault(f"profile::{slot}", {"name": None, "values": {}, "seen": {}, "stamp": None})
+        self.problem = ""
 
     def open(self, name: str, start: dict | None = None) -> None:
         if self.mem["name"] == name:
+            self.reload()
             return self.flush()
         self.flush()
         path = path_for(name)
+        when = stamp(path)
         values = read(path)
         for key in set(self.mem["seen"]) | (self.carry & set(values)):
             follows = values and self.mem["seen"].get(key, (None, False))[1]        # e.g. "To" = today
             if key not in self.carry or key in values or follows:
                 self.ss.pop(key, None)
-        self.mem.update(name=name, values=values or dict(start or {}), seen={}, fresh=not values)
+        self.mem.update(name=name, values=values or dict(start or {}), seen={}, fresh=not values, stamp=when, bad=None)
+
+    def changed_on_disk(self) -> bool:
+        """Somebody saved the file since we last read or wrote it."""
+        return bool(self.mem["name"]) and stamp(path_for(self.mem["name"])) not in (None, self.mem["stamp"])
+
+    def reload(self) -> None:
+        """Take in edits made to the file while the app is running. A value that can't be used is ignored and reported."""
+        mem = self.mem
+        if not self.changed_on_disk():
+            self.problem = mem.get("bad") or ""
+            return
+        path = path_for(mem["name"])
+        when = stamp(path)
+        try:
+            disk = parse(path)
+        except OSError as e:                                       # the editor is still saving: try again shortly
+            self.problem = f"Could not open {path.name}: {e}"
+            return
+        except (ValueError, KeyError, TypeError) as e:             # maybe half saved: keep what we have, look again later
+            mem.update(bad=f"{path.name} has a mistake in it, so the app keeps the settings it had: {e}", stamp=when)
+            self.problem = mem["bad"]
+            return
+        bad = []
+        for key in set(disk) | set(mem["values"]):
+            old, new = mem["values"].get(key), disk.get(key)
+            if key in NEVER or old == new:
+                continue
+            if key not in mem["seen"]:                             # not on screen now: checked when it is shown
+                mem["values"][key] = new
+                continue
+            default, auto, choices, low, high = mem["seen"][key]
+            v = clean(new, default, choices, low, high)
+            if new is not None and (encode(v) != new or isinstance(new, bool) != isinstance(default, bool)):
+                bad.append(key.split("::")[-1])
+                continue
+            if key in self.ss and encode(self.ss[key]) != (encode(default) if old is None else old):
+                continue                                           # also just changed on screen: that one wins
+            mem["values"][key] = encode(v)
+            self.ss[key] = v
+        mem.update(stamp=when, bad=f"{path.name}: these values can't be used, so the app kept the old ones: "
+                                   f"{', '.join(sorted(bad))}" if bad else None)
+        self.problem = mem["bad"] or ""
 
     def prep(self, key, default, choices=None, low=None, high=None, auto=False):
         """Call just before the widget. auto=True: while untouched, the value follows the default (e.g. today's date)."""
@@ -128,7 +186,7 @@ class Profile:
             self.ss[key] = clean(self.mem["values"].get(key), default, choices, low, high)
         elif auto and key in seen and self.ss[key] == seen[key][0]:
             self.ss[key] = default
-        seen[key] = (default, auto)
+        seen[key] = (default, auto, choices, low, high)
 
     def flush(self) -> None:
         mem = self.mem
@@ -142,8 +200,10 @@ class Profile:
             changes = {**mem["values"], **changes}
         gone = [k for k in drop if k in mem["values"]]
         if changes or gone:
+            base = mem["values"]
             mem["values"] = {k: v for k, v in {**mem["values"], **changes}.items() if k not in gone}
-            update(path_for(mem["name"]), mem["name"], changes, gone)
+            update(path_for(mem["name"]), mem["name"], changes, gone, base)
+            mem.update(stamp=stamp(path_for(mem["name"])), bad=None)
 
     def reset(self) -> None:
         """Forget this strategy's saved values and go back to the defaults (symbol and dates stay)."""
@@ -155,4 +215,4 @@ class Profile:
             path_for(self.mem["name"]).unlink(missing_ok=True)
         except OSError as e:
             last_error = f"Could not delete the settings file: {e}"
-        self.mem.update(values={}, seen={})
+        self.mem.update(values={}, seen={}, stamp=None, bad=None)
