@@ -829,21 +829,22 @@ with tab_data:
             if st.button("Clear download cache", help="Force the next run to download fresh bars from Alpaca."):
                 cached_bars.clear()
                 st.rerun()
-    st.markdown("**Stored market data (Postgres)**")
+    st.markdown("**Stored market data (DuckDB + Parquet)**")
     if not store.enabled():
-        st.caption("Off. Set enabled = true under [database] in settings.toml to turn it on.")
+        st.caption("Off. Set enabled = true under [storage] in settings.toml to turn it on.")
     else:
         try:
             saved = store.summary()
             if store.last_error:
-                st.warning(f"The last download did not use the database: {store.last_error}")
-            st.caption(f"{saved['Bars'].sum():,} bars stored. Each bar is downloaded once, then read from the database.")
+                st.warning(f"The last download did not use the stored files: {store.last_error}")
+            st.caption(f"{saved['Bars'].sum():,} bars stored. Each bar is downloaded once, then read from "
+                       f"`{store.folder()}`.")
             st.dataframe(saved, width="stretch", hide_index=True)
-            if st.button(f"Delete stored {symbol} data", help="Removes this symbol from the database. It is downloaded "
+            if st.button(f"Delete stored {symbol} data", help="Removes this symbol's stored files. It is downloaded "
                                                              "again the next time you need it."):
                 store.delete(symbol)
                 cached_bars.clear()
                 st.rerun()
-        except Exception as e:                               # database stopped or not set up
-            st.warning("The database is not available, so the app downloads from Alpaca each time. "
+        except Exception as e:                               # folder missing, locked or not writable
+            st.warning("The stored files are not available, so the app downloads from Alpaca each time. "
                        f"{str(e).strip().splitlines()[0][:200]}")

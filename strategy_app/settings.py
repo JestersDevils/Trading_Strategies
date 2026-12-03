@@ -15,7 +15,7 @@ PATH = Path(__file__).resolve().parent / "settings.toml"
 DEFAULTS = {
     "alpaca": {"api_key": "", "secret_key": "", "feed": "iex"},
     "defaults": {"symbol": "SPY", "timeframe": "1 Day"},
-    "database": {"enabled": "true", "host": "localhost", "port": "5432", "dbname": "market_data", "user": "strategy_lab"},
+    "storage": {"enabled": "true", "folder": ""},
 }
 
 TEMPLATE = '''# Strategy Lab settings. This file is git-ignored: your keys stay on this computer.
@@ -35,14 +35,11 @@ symbol = "{symbol}"
 # One of: 1 Min, 5 Min, 15 Min, 30 Min, 1 Hour, 4 Hour, 1 Day, 1 Week
 timeframe = "{timeframe}"
 
-[database]
-# Stores downloaded market data in Postgres (see README). Set to false to download every time instead.
-# The password is not kept here: Postgres reads it from %APPDATA%\\postgresql\\pgpass.conf
+[storage]
+# Keeps downloaded market data in Parquet files (read with DuckDB). Set to false to download every time instead.
 enabled = {enabled}
-host = "{host}"
-port = "{port}"
-dbname = "{dbname}"
-user = "{user}"
+# Where to keep the files. Empty = strategy_app/market_data
+folder = "{folder}"
 '''
 
 
@@ -51,7 +48,7 @@ def _escape(v: str) -> str:
 
 
 def render(values: dict) -> str:
-    flat = {**values["alpaca"], **values["defaults"], **DEFAULTS["database"], **values.get("database", {})}
+    flat = {**values["alpaca"], **values["defaults"], **DEFAULTS["storage"], **values.get("storage", {})}
     flat["enabled"] = str(flat["enabled"]).lower()
     return TEMPLATE.format(**{k: _escape(v) for k, v in flat.items()})
 
@@ -80,7 +77,7 @@ def load() -> dict:
 def save(api_key: str, secret_key: str, feed: str, symbol: str, timeframe: str) -> Path:
     PATH.write_text(render({"alpaca": {"api_key": api_key, "secret_key": secret_key, "feed": feed},
                             "defaults": {"symbol": symbol, "timeframe": timeframe},
-                            "database": load()["database"]}), encoding="utf-8")
+                            "storage": load()["storage"]}), encoding="utf-8")
     return PATH
 
 

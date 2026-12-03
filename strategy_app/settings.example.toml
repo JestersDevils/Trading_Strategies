@@ -15,11 +15,8 @@ symbol = "SPY"
 # One of: 1 Min, 5 Min, 15 Min, 30 Min, 1 Hour, 4 Hour, 1 Day, 1 Week
 timeframe = "1 Day"
 
-[database]
-# Stores downloaded market data in Postgres (see README). Set to false to download every time instead.
-# The password is not kept here: Postgres reads it from %APPDATA%\postgresql\pgpass.conf
+[storage]
+# Keeps downloaded market data in Parquet files (read with DuckDB). Set to false to download every time instead.
 enabled = true
-host = "localhost"
-port = "5432"
-dbname = "market_data"
-user = "strategy_lab"
+# Where to keep the files. Empty = strategy_app/market_data
+folder = ""

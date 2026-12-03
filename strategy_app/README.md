@@ -55,14 +55,15 @@ Every input has a tooltip (the ⓘ next to it) explaining what it does.
 - Position size is a % of equity or a % of equity risked to the stop, never more than equity (no leverage).
 - A position still open at the end is shown separately, not counted as a closed trade.
 
-## Market data database (Postgres)
+## Stored market data (DuckDB + Parquet)
 
-Downloaded bars are kept in a Postgres database called `market_data`, so each bar is downloaded once. If the database is
-off, the app still works and downloads from Alpaca each time. Live paper trading always reads straight from Alpaca.
-Old prices are replaced automatically when a split or dividend changes them. The Data tab shows what is stored.
+Downloaded bars are kept in `strategy_app/market_data/`, one Parquet file per symbol, timeframe and feed, so each bar is
+downloaded once. There is nothing to install or start beyond `requirements.txt`. If the files can't be used, the app still
+works and downloads from Alpaca each time. Live paper trading always reads straight from Alpaca. Old prices are replaced
+automatically when a split or dividend changes them. The Data tab shows what is stored.
 
-Set up on a new computer: install Postgres 18, add the two lines shown in `setup_db.py` to `pgpass.conf`, then run
-`python strategy_app/setup_db.py`. Passwords stay in `pgpass.conf`, outside this project.
+Query the files yourself: `duckdb.sql("SELECT * FROM 'strategy_app/market_data/*.parquet'")`. Times (`ts`) are UTC. To move the
+folder or turn this off, edit `[storage]` in `settings.toml`.
 
 ## Live paper mode: what to know
 
