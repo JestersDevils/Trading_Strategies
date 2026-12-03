@@ -256,6 +256,9 @@ def metrics(trades: pd.DataFrame, equity: pd.Series, close: pd.Series, s: Settin
         "Max drawdown %": dd,
         "Sharpe": rets.mean() / rets.std() * np.sqrt(252) if len(rets) > 1 and rets.std() > 0 else np.nan,
         "Sortino": rets.mean() / downside * np.sqrt(252) if downside > 0 else np.nan,
+        "Avg day %": rets.mean() * 100 if len(rets) else np.nan,
+        "Positive days %": (rets > 0).mean() * 100 if len(rets) else np.nan,
+        "Negative days %": (rets < 0).mean() * 100 if len(rets) else np.nan,
         "Trades": len(trades),
     }
     if len(trades):
