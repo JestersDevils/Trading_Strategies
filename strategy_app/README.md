@@ -35,6 +35,9 @@ Every input has a tooltip (the ⓘ next to it) explaining what it does.
 
 - **Category / Strategy**: 49 strategies in 13 families. The caption under each says what it does and which scripts it came from.
 - **Preset**: parameter sets taken from the original scripts, where a family had several.
+- **Combine with a second strategy**: trades only when two strategies agree, either by signalling within a few bars of each
+  other or by both holding the same side. You choose whose exit closes the trade and whose stops are used. The Backtest
+  tab compares the pair with each one alone. Works in replay and live paper too.
 - **Direction**: long only, short only, or long & short (reversing). Strategies with their own short rules use them;
   the rest open a short on their exit signal and cover on their entry signal ("mirrored" below).
 - **Use the strategy's exit rules**: on = the original script's stop / target / time exit / sizing, summarised under

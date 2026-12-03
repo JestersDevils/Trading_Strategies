@@ -53,6 +53,7 @@ class Result:
     targets: pd.Series
     metrics: dict
     final_state: dict = field(default_factory=dict)
+    wanted: pd.Series | None = None      # position (+1/0/-1) the rules want after each bar's close
 
 
 def _arr(s, idx, fill):
@@ -92,6 +93,7 @@ def backtest(df: pd.DataFrame, sig, s: Settings) -> Result:
     trades = []
     eq, pos_hist = np.full(n, np.nan), np.zeros(n)
     stop_hist, tgt_hist = np.full(n, np.nan), np.full(n, np.nan)
+    wanted = np.zeros(n, int)
 
     def fill(px, side):                          # side +1 buy, -1 sell
         return px * (1 + slip * side)
@@ -190,6 +192,7 @@ def backtest(df: pd.DataFrame, sig, s: Settings) -> Result:
         pos_hist[i] = qty
         stop_hist[i] = stop if stop is not None else np.nan
         tgt_hist[i] = target if target is not None else np.nan
+        wanted[i] = np.sign(qty)
         if i < s.warmup:
             continue
         if qty > 0:
@@ -213,6 +216,8 @@ def backtest(df: pd.DataFrame, sig, s: Settings) -> Result:
                     stop_order = (-1, se_stop[i])
                 else:
                     pending = -1
+        if pending is not None:
+            wanted[i] = pending
 
     open_trade = None
     if qty != 0:
@@ -224,6 +229,7 @@ def backtest(df: pd.DataFrame, sig, s: Settings) -> Result:
     equity = pd.Series(eq, index=idx, name="equity")
     result = Result(trades=trades_df, equity=equity, position=pd.Series(pos_hist, index=idx),
                     stops=pd.Series(stop_hist, index=idx), targets=pd.Series(tgt_hist, index=idx), metrics={},
+                    wanted=pd.Series(wanted, index=idx),
                     final_state={"position": cur, "target": pending if pending is not None else cur,
                                  "pending": pending, "stop_order": stop_order, "open_trade": open_trade,
                                  "stop": stop, "take_profit": target})

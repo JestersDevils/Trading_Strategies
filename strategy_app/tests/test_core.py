@@ -182,6 +182,46 @@ def test_no_keys_in_committed_settings():
     assert "strategy_app/settings.toml" in ignored
 
 
+def test_combine_rules():
+    from combine import active, normalise
+    on, off = np.zeros(10, bool), np.zeros(10, bool)
+    on[2] = True
+    assert list(np.flatnonzero(active(on, off, 3))) == [2, 3, 4, 5]
+    off[4] = True
+    assert list(np.flatnonzero(active(on, off, 3))) == [2, 3]            # an exit cancels the waiting signal
+    o = np.full(5, 100.0)
+    df = _toy(o, o - 1, o, highs=np.array([100.5, 100.5, 103, 100.5, 100.5]))
+    lv = pd.Series([np.nan, 102.0, np.nan, 102.0, np.nan], index=df.index)
+    n = normalise(_sig(df, entry=[1, 3], exit=[], entry_stop=lv), df)
+    assert list(np.flatnonzero(n["le"])) == [2]                          # counts only once the level is reached
+
+
+def test_combined_trades_only_when_both_agree():
+    """Every combined entry needs a recent entry from both, for each mode, and nothing may use future bars."""
+    import combine as cb
+    df = bars(1500)
+    daily = [s for s in REGISTRY.values() if not s.intraday_only]
+    pairs = list(zip(daily, daily[7:] + daily[:7]))
+    trades = 0
+    for a, b in pairs:
+        c = cb.Combined(a, b)
+        for mode in cb.MODES:
+            for ex in (cb.EXIT_EITHER, cb.EXIT_BOTH):
+                p = {"a": a.defaults(), "b": b.defaults(), "mode": mode, "window": 5, "exit_when": ex,
+                     "stops_from": "First strategy"}
+                full, part = c.run(df, **p), c.run(df.iloc[:1000], **p)
+                for f in SIGNAL_FIELDS:
+                    assert _same(getattr(part, f), getattr(full, f), 1000), f"{c.name} {mode}: {f} depends on future bars"
+                if mode == cb.SIGNALS:
+                    for s, q in c.pairs(p):
+                        n = cb.normalise(s.run(df, **q), df)
+                        for mine, theirs in (("entry", "le"), ("short_entry", "se")):
+                            near = pd.Series(n[theirs]).rolling(6, min_periods=1).max().to_numpy(bool)
+                            assert near[getattr(full, mine).to_numpy()].all(), c.name
+                trades += len(backtest(df, full, Settings(warmup=c.warmup(p), direction="both", **c.exits(p))).trades)
+    assert trades > 100
+
+
 if __name__ == "__main__":
     for fn in [v for k, v in dict(globals()).items() if k.startswith("test_")]:
         fn()

@@ -20,6 +20,7 @@ import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import combine as cb                                      # noqa: E402
 import data as alp                                        # noqa: E402
 import settings as app_settings                           # noqa: E402
 from charts import build_figure                           # noqa: E402
@@ -63,8 +64,8 @@ def cached_bars(_client, symbol, tf, start, end, feed, regular_hours):
 
 
 @st.cache_data(show_spinner=False, max_entries=24)
-def cached_signals(strategy_name: str, params_items: tuple, df: pd.DataFrame, version: str = "") -> Signals:
-    return REGISTRY[strategy_name].run(df, **dict(params_items))
+def cached_signals(strategy_name: str, params_items: tuple, df: pd.DataFrame, version: str, _strategy) -> Signals:
+    return _strategy.run(df, **dict(params_items))
 
 
 def slice_signals(sig: Signals, n: int) -> Signals:
@@ -202,7 +203,8 @@ def show_metrics(m: dict):
 
 
 def run_strategy(df, strategy, params, settings, sig=None):
-    sig = sig if sig is not None else cached_signals(strategy.name, tuple(sorted(params.items())), df, strategy.version(params))
+    sig = sig if sig is not None else cached_signals(strategy.name, tuple(sorted(params.items())), df,
+                                                          strategy.version(params), strategy)
     s = replace(settings, warmup=strategy.warmup(params))
     return sig, backtest(df, sig, s)
 
@@ -293,6 +295,47 @@ with st.sidebar:
                      on_change=apply_preset, args=(strategy,),
                      help="Parameter sets taken from the original scripts. Choosing one fills in the inputs below.")
     raw_params = param_widgets(strategy, st)
+
+    use_combo = st.checkbox("➕ Combine with a second strategy", key="combine",
+                            help="Trade only when both strategies give the same signal.")
+    if use_combo:
+        first = strategy
+        st.subheader("Second strategy")
+        cat2 = st.selectbox("Second category", categories, key="category2",
+                            index=categories.index("RSI & oscillators") if "RSI & oscillators" in categories else 0,
+                            help="Family of the second strategy.")
+        names2 = sorted(n for n, s in REGISTRY.items() if s.category == cat2 and n != first.name)
+        if not names2:
+            st.warning("The only strategy in this family is already your first one. Pick another family.")
+            use_combo = False
+    if use_combo:
+        second = REGISTRY[st.selectbox("Second strategy", names2, key=f"strategy2::{cat2}::{first.name}",
+                                       help="The strategy that must agree with the first one.")]
+        st.caption(second.description)
+        if second.intraday_only and not intraday:
+            st.warning("The second strategy works on intraday bars only. Pick a minute or hour timeframe.")
+        if second.presets:
+            st.selectbox("Second preset", ["(custom)"] + list(second.presets), key=f"preset::{second.name}",
+                         on_change=apply_preset, args=(second,),
+                         help="Ready-made inputs for the second strategy. Choosing one fills in the inputs below.")
+        params2 = param_widgets(second, st)
+        st.subheader("How they combine")
+        mode = st.selectbox("They agree when", cb.MODES, key="combo_mode",
+                            help="Same signal close together: both give a buy (or both a short) within a few bars, and "
+                                 "neither has exited since. Both in the same position: each strategy, run alone with its "
+                                 "own stops, would be holding the same side, however long ago it got in.")
+        window = st.number_input("Bars apart at most", 0, 100, 5, 1, key="combo_window", disabled=mode != cb.SIGNALS,
+                                 help="How far apart the two signals may be. 0 means on the same bar, which is rare.")
+        exit_when = st.selectbox("Get out", cb.EXITS, key="combo_exit",
+                                 help="Which exit signal closes the trade. A signal to trade the other way counts as an "
+                                      "exit. With 'both' in signal mode, the two exits must also be close together.")
+        stops_from = st.selectbox("Stops, targets and sizing from", cb.STOPS_FROM, key="combo_stops",
+                                  help="Whose own exit rules also protect the trade. Used when 'Use the strategy's exit "
+                                       "rules' is on.")
+        strategy = cb.Combined(first, second)
+        strat_name = strategy.name
+        raw_params = {"a": raw_params, "b": params2, "mode": mode, "window": int(window), "exit_when": exit_when,
+                      "stops_from": stops_from}
     params = strategy.resolve(raw_params, symbol)
     live_params = strategy.resolve(raw_params, symbol, live=True)
     if strategy.status(params, symbol):
@@ -435,6 +478,19 @@ with tab_bt:
         for note in strategy.notes(df, params, symbol, ss.feed, source != "Alpaca", direction):
             st.warning(note)
         show_metrics(res.metrics)
+        if use_combo:
+            st.markdown("**Together or alone?** Same stock, dates and direction. Each one alone uses its own exit rules.")
+            rows = [(strategy.name + " (together)", res)]
+            for s_one, p_one in strategy.pairs(params):
+                base = replace(settings, sizing="percent_equity", percent_equity=float(pct), stop="none", target="none",
+                               max_bars=0, time_exit_at_close=False)
+                rows.append((s_one.name + " alone",
+                             run_strategy(df, s_one, p_one, replace(base, **s_one.exits(p_one)))[1]))
+            keep = ("Total return %", "Max drawdown %", "Sharpe", "Trades", "Win rate %", "Profit factor")
+            st.dataframe(pd.DataFrame([{"": n, **{k: fmt_metric(k, r_.metrics.get(k)) for k in keep}} for n, r_ in rows]),
+                         width="stretch", hide_index=True)
+            if len(res.trades) < 20:
+                st.warning(f"Only {len(res.trades)} completed trades together. That is too few to tell skill from luck.")
         fig = build_figure(df, sig, res.trades, res.equity, res.stops, intraday, title=f"{symbol} {tf}",
                            start_equity=settings.start_equity, open_trade=res.final_state["open_trade"],
                            targets=res.targets)
@@ -715,7 +771,7 @@ with tab_train:
                              help="One or more symbols, separated by commas or spaces. At least 2 years of history each.")
         want = list(dict.fromkeys(x.upper() for x in re.split(r"[,\s]+", text) if x))
         bad = [x for x in want if not lstm.valid_symbol(x)]
-        live_now = ss.live["running"] and ss.live["key"][0] in want and ss.live["key"][2] == strat_name
+        live_now = ss.live["running"] and ss.live["key"][0] in want and "LSTM" in ss.live["key"][2]
         if bad:
             st.error("Not valid symbols: " + ", ".join(bad))
         if live_now:
