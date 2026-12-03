@@ -43,6 +43,17 @@ Every input has a tooltip (the ⓘ next to it) explaining what it does.
 - **Use the strategy's exit rules**: on = the original script's stop / target / time exit / sizing, summarised under
   the checkbox; off = set your own under **Risk & exits**.
 
+## Saved strategy settings
+
+Every choice is saved automatically and comes back when you switch strategies or restart the app. Each strategy, and each
+combined pair, has its own file in `strategy_app/strategy_settings/` (git-ignored). A file holds the inputs, preset, symbol,
+timeframe, dates, direction, risk and exits, replay speed and live order size. `_last_used.json` remembers which strategy was
+open. A strategy you have not opened before starts with the symbol and dates on screen. Dates you have not changed follow
+today. To edit a file by hand, close the app first. **↺ Reset this strategy's settings** goes back to the defaults.
+
+Never saved here: Alpaca keys (they stay in `settings.toml`), and the **Place orders** and **Sync position** switches, which
+always start off.
+
 ## How trades are simulated
 
 - Signals are evaluated at a bar's close and filled at the **next bar's open**, plus slippage (bps per side).

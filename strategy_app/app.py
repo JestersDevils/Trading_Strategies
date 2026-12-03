@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import combine as cb                                      # noqa: E402
 import data as alp                                        # noqa: E402
+import profiles                                           # noqa: E402
 import store                                              # noqa: E402
 import settings as app_settings                           # noqa: E402
 from charts import build_figure                           # noqa: E402
@@ -112,26 +113,23 @@ def param_widgets(strategy, container) -> dict:
         key = pkey(strategy, p.name)
         label = p.label or p.name
         h = p.help or None
-        # Give a default only the first time; afterwards the value lives in session state (presets write there).
-        first = key not in ss
         if p.kind == "choice":
-            kw = {"index": p.choices.index(p.default)} if first else {}
-            vals[p.name] = container.selectbox(label, p.choices, key=key, help=h, **kw)
+            prof.prep(key, p.default, choices=p.choices)
+            vals[p.name] = container.selectbox(label, p.choices, key=key, help=h)
         elif p.kind == "bool":
-            kw = {"value": p.default} if first else {}
-            vals[p.name] = container.checkbox(label, key=key, help=h, **kw)
+            prof.prep(key, p.default)
+            vals[p.name] = container.checkbox(label, key=key, help=h)
         elif p.kind == "int":
-            kw = {"value": int(p.default)} if first else {}
+            prof.prep(key, int(p.default), low=int(p.min), high=int(p.max))
             vals[p.name] = int(container.number_input(label, min_value=int(p.min), max_value=int(p.max),
-                                                      step=int(p.step or 1), key=key, help=h, **kw))
+                                                      step=int(p.step or 1), key=key, help=h))
         else:
             step = float(p.step or 0.1)
             fmt = "%.6f" if step < 1e-3 else ("%.3f" if step < 0.01 else None)
-            kw = {"value": float(p.default)} if first else {}
-            if not first:
-                ss[key] = float(ss[key])                    # presets may hold ints for float inputs
+            prof.prep(key, float(p.default), low=float(p.min), high=float(p.max))
+            ss[key] = float(ss[key])                        # presets may hold ints for float inputs
             vals[p.name] = float(container.number_input(label, min_value=float(p.min), max_value=float(p.max),
-                                                        step=step, key=key, help=h, format=fmt, **kw))
+                                                        step=step, key=key, help=h, format=fmt))
     return vals
 
 
@@ -222,8 +220,9 @@ def load_settings_into_session(force: bool = False):
         ss["api_key"] = cfg["alpaca"]["api_key"]
         ss["api_secret"] = cfg["alpaca"]["secret_key"]
         ss["feed"] = cfg["alpaca"]["feed"] if cfg["alpaca"]["feed"] in ("iex", "sip") else "iex"
-        ss["symbol"] = cfg["defaults"]["symbol"].upper() or "SPY"
-        ss["tf"] = cfg["defaults"]["timeframe"] if cfg["defaults"]["timeframe"] in alp.TIMEFRAMES else "1 Day"
+        if not force:                                        # each strategy remembers its own symbol and timeframe
+            ss["symbol"] = cfg["defaults"]["symbol"].upper() or "SPY"
+            ss["tf"] = cfg["defaults"]["timeframe"] if cfg["defaults"]["timeframe"] in alp.TIMEFRAMES else "1 Day"
         ss["source"] = "Alpaca" if ss["api_key"] and ss["api_secret"] else "Demo (synthetic)"
         if force:
             ss["settings_msg"] = f"Reloaded {app_settings.PATH.name}."
@@ -238,9 +237,54 @@ def save_session_to_settings():
 app_settings.ensure_file()
 load_settings_into_session()
 
+MARKET_KEYS = ["symbol", "tf", "source", "feed", "rth", "end"] + [f"start::{t}" for t in alp.TIMEFRAMES]
+picks = profiles.Profile(ss, "picks")                        # which strategy is open
+prof = profiles.Profile(ss, "strategy", carry=MARKET_KEYS)   # that strategy's own settings
+picks.open("_last_used")
+
 with st.sidebar:
     st.title("📈 Strategy Lab")
+    # The strategy is chosen first, because its saved settings fill in everything else. The boxes keep the order on screen.
+    top_box = st.container()
 
+    st.subheader("Strategy")
+    categories = sorted({s.category for s in REGISTRY.values()})
+    picks.prep("category", "Supertrend", choices=categories)
+    cat = st.selectbox("Category", categories, key="category",
+                       help="Strategies are grouped by family. Every one is a port of one or more scripts in this repo.")
+    names = sorted(n for n, s in REGISTRY.items() if s.category == cat)
+    picks.prep(f"strategy::{cat}", names[0], choices=names)
+    strat_name = st.selectbox("Strategy", names, key=f"strategy::{cat}", help="Pick a strategy in this family.")
+    strategy = first = REGISTRY[strat_name]
+    first_box = st.container()
+
+    picks.prep("combine", False)
+    use_combo = st.checkbox("➕ Combine with a second strategy", key="combine",
+                            help="Trade only when both strategies give the same signal.")
+    if use_combo:
+        st.subheader("Second strategy")
+        picks.prep("category2", "RSI & oscillators", choices=categories)
+        cat2 = st.selectbox("Second category", categories, key="category2",
+                            help="Family of the second strategy.")
+        names2 = sorted(n for n, s in REGISTRY.items() if s.category == cat2 and n != first.name)
+        if not names2:
+            st.warning("The only strategy in this family is already your first one. Pick another family.")
+            use_combo = False
+    if use_combo:
+        picks.prep(f"strategy2::{cat2}::{first.name}", names2[0], choices=names2)
+        second = REGISTRY[st.selectbox("Second strategy", names2, key=f"strategy2::{cat2}::{first.name}",
+                                       help="The strategy that must agree with the first one.")]
+    picks.flush()
+    if use_combo:                       # a new pair starts from each strategy's own saved inputs
+        prof.flush()
+        own = [(s, profiles.read(profiles.path_for(s.name))) for s in (first, second)]
+        prof.open(f"{first.name} + {second.name}",
+                  {k: v for s, saved in own for k, v in saved.items()
+                   if k.startswith(f"p::{s.name}::") or k == f"preset::{s.name}"})
+    else:
+        prof.open(first.name)
+
+with top_box:
     with st.expander("Alpaca connection", expanded=not keys_ok()):
         st.text_input("API key ID", key="api_key", type="password",
                       help="Your Alpaca API key ID (Paper Trading > API Keys on alpaca.markets). Loaded from "
@@ -248,6 +292,7 @@ with st.sidebar:
         st.text_input("Secret key", key="api_secret", type="password",
                       help="The secret that goes with the key ID. Loaded from strategy_app/settings.toml, or the "
                            "ALPACA_SECRET_KEY environment variable.")
+        prof.prep("feed", "iex", choices=["iex", "sip"])
         st.selectbox("Data feed", ["iex", "sip"], key="feed",
                      help="IEX: free, real-time, but only trades on the IEX exchange (lower volume). SIP: all US "
                           "exchanges; the most recent 15 minutes need a paid data plan.")
@@ -256,83 +301,78 @@ with st.sidebar:
                   help="Write the keys, feed, symbol and timeframe shown here to strategy_app/settings.toml "
                        "(git-ignored, stays on this computer).")
         b2.button("⟳ Reload settings", on_click=load_settings_into_session, kwargs={"force": True}, width="stretch",
-                  help="Re-read strategy_app/settings.toml after you edit it in a text editor.")
+                  help="Re-read the keys and feed from strategy_app/settings.toml after you edit it in a "
+                       "text editor.")
         if ss.get("settings_error"):
             st.error(ss["settings_error"])
         if ss.get("settings_msg"):
             st.success(ss.pop("settings_msg"))
         st.caption(f"Settings file: `{app_settings.PATH}`. Trading always uses the **paper** endpoint.")
 
+    prof.prep("source", "Demo (synthetic)", choices=["Alpaca", "Demo (synthetic)"])
     source = st.radio("Data source", ["Alpaca", "Demo (synthetic)"], horizontal=True, key="source",
                       help="Alpaca downloads real bars. Demo generates a random price series so you can try the app "
                            "without keys.")
 
     st.subheader("Market")
+    prof.prep("symbol", "SPY")
     symbol = st.text_input("Symbol", key="symbol",
                            help="Any US stock or ETF ticker Alpaca supports, e.g. AAPL, MSFT, QQQ.").strip().upper()
+    prof.prep("tf", "1 Day", choices=list(alp.TIMEFRAMES))
     tf = st.selectbox("Timeframe", list(alp.TIMEFRAMES), key="tf",
                       help="Bar size. Signals are evaluated when each bar closes.")
     intraday = alp.is_intraday(tf)
     default_days = {"1 Min": 10, "5 Min": 60, "15 Min": 120, "30 Min": 240, "1 Hour": 365,
                     "4 Hour": 730, "1 Day": 365 * 5, "1 Week": 365 * 10}[tf]
+    prof.prep(f"start::{tf}", date.today() - timedelta(days=default_days), low=date(1990, 1, 1),
+              high=date.today(), auto=True)
+    prof.prep("end", date.today(), low=date(1990, 1, 1), high=date.today(), auto=True)
+    prof.prep("rth", True)
     c1, c2 = st.columns(2)
-    start_d = c1.date_input("From", value=date.today() - timedelta(days=default_days), key=f"start::{tf}",
+    start_d = c1.date_input("From", min_value=date(1990, 1, 1), max_value=date.today(), key=f"start::{tf}",
                             help="First day of history to download. Include enough extra history for the warmup.")
-    end_d = c2.date_input("To", value=date.today(), key="end", help="Last day of history to download.")
-    regular = st.checkbox("Regular hours only (9:30–16:00 ET)", value=True, disabled=not intraday, key="rth",
+    end_d = c2.date_input("To", min_value=date(1990, 1, 1), max_value=date.today(), key="end",
+                          help="Last day of history to download.")
+    regular = st.checkbox("Regular hours only (9:30–16:00 ET)", disabled=not intraday, key="rth",
                           help="Drop pre-market and after-hours bars. Intraday timeframes only.")
 
-    st.subheader("Strategy")
-    categories = sorted({s.category for s in REGISTRY.values()})
-    cat = st.selectbox("Category", categories, key="category",
-                       index=categories.index("Supertrend") if "Supertrend" in categories else 0,
-                       help="Strategies are grouped by family. Every one is a port of one or more scripts in this repo.")
-    names = sorted(n for n, s in REGISTRY.items() if s.category == cat)
-    strat_name = st.selectbox("Strategy", names, key=f"strategy::{cat}", help="Pick a strategy in this family.")
-    strategy = REGISTRY[strat_name]
+with first_box:
     st.caption(strategy.description)
     st.caption(f"Ported from: `{strategy.source}`")
     if strategy.intraday_only and not intraday:
         st.warning("This strategy works on intraday bars only. Pick a minute or hour timeframe.")
     if strategy.presets:
+        prof.prep(f"preset::{strategy.name}", "(custom)", choices=["(custom)"] + list(strategy.presets))
         st.selectbox("Preset", ["(custom)"] + list(strategy.presets), key=f"preset::{strategy.name}",
                      on_change=apply_preset, args=(strategy,),
                      help="Parameter sets taken from the original scripts. Choosing one fills in the inputs below.")
     raw_params = param_widgets(strategy, st)
 
-    use_combo = st.checkbox("➕ Combine with a second strategy", key="combine",
-                            help="Trade only when both strategies give the same signal.")
+with st.sidebar:
     if use_combo:
-        first = strategy
-        st.subheader("Second strategy")
-        cat2 = st.selectbox("Second category", categories, key="category2",
-                            index=categories.index("RSI & oscillators") if "RSI & oscillators" in categories else 0,
-                            help="Family of the second strategy.")
-        names2 = sorted(n for n, s in REGISTRY.items() if s.category == cat2 and n != first.name)
-        if not names2:
-            st.warning("The only strategy in this family is already your first one. Pick another family.")
-            use_combo = False
-    if use_combo:
-        second = REGISTRY[st.selectbox("Second strategy", names2, key=f"strategy2::{cat2}::{first.name}",
-                                       help="The strategy that must agree with the first one.")]
         st.caption(second.description)
         if second.intraday_only and not intraday:
             st.warning("The second strategy works on intraday bars only. Pick a minute or hour timeframe.")
         if second.presets:
+            prof.prep(f"preset::{second.name}", "(custom)", choices=["(custom)"] + list(second.presets))
             st.selectbox("Second preset", ["(custom)"] + list(second.presets), key=f"preset::{second.name}",
                          on_change=apply_preset, args=(second,),
                          help="Ready-made inputs for the second strategy. Choosing one fills in the inputs below.")
         params2 = param_widgets(second, st)
         st.subheader("How they combine")
+        prof.prep("combo_mode", cb.MODES[0], choices=cb.MODES)
         mode = st.selectbox("They agree when", cb.MODES, key="combo_mode",
                             help="Same signal close together: both give a buy (or both a short) within a few bars, and "
                                  "neither has exited since. Both in the same position: each strategy, run alone with its "
                                  "own stops, would be holding the same side, however long ago it got in.")
-        window = st.number_input("Bars apart at most", 0, 100, 5, 1, key="combo_window", disabled=mode != cb.SIGNALS,
+        prof.prep("combo_window", 5, low=0, high=100)
+        window = st.number_input("Bars apart at most", 0, 100, step=1, key="combo_window", disabled=mode != cb.SIGNALS,
                                  help="How far apart the two signals may be. 0 means on the same bar, which is rare.")
+        prof.prep("combo_exit", cb.EXITS[0], choices=cb.EXITS)
         exit_when = st.selectbox("Get out", cb.EXITS, key="combo_exit",
                                  help="Which exit signal closes the trade. A signal to trade the other way counts as an "
                                       "exit. With 'both' in signal mode, the two exits must also be close together.")
+        prof.prep("combo_stops", cb.STOPS_FROM[0], choices=cb.STOPS_FROM)
         stops_from = st.selectbox("Stops, targets and sizing from", cb.STOPS_FROM, key="combo_stops",
                                   help="Whose own exit rules also protect the trade. Used when 'Use the strategy's exit "
                                        "rules' is on.")
@@ -347,14 +387,16 @@ with st.sidebar:
 
     st.subheader("Trading")
     dirs = list(DIRECTIONS)
-    direction = st.selectbox("Direction", dirs, index=dirs.index(strategy.default_direction),
+    prof.prep(f"dir::{strategy.name}", strategy.default_direction, choices=dirs)
+    direction = st.selectbox("Direction", dirs,
                              format_func=DIRECTIONS.get, key=f"dir::{strategy.name}",
                              help=("Long only: buy and sell. Short only: sell short and buy to cover. Long & short: "
                                    "reverse between the two. " +
                                    ("This strategy has its own short rules." if strategy.native_short else
                                     "This strategy has no short rules of its own, so a short is opened on its exit "
                                     "signal and covered on its entry signal.")))
-    use_strat_exits = st.checkbox("Use the strategy's exit rules", value=True, key=f"sx::{strategy.name}",
+    prof.prep(f"sx::{strategy.name}", True)
+    use_strat_exits = st.checkbox("Use the strategy's exit rules", key=f"sx::{strategy.name}",
                                   help="On: use the stops / targets / time exits from the original script. "
                                        "Off: set your own under Risk & exits.")
     strat_exits = strategy.exits(params)
@@ -362,42 +404,66 @@ with st.sidebar:
         st.caption(describe_exits(strat_exits))
 
     with st.expander("Risk & exits", expanded=not use_strat_exits):
-        start_equity = st.number_input("Starting equity $", 1000.0, 1e9, 100_000.0, 1000.0,
+        prof.prep("risk::start_equity", 100_000.0, low=1000.0, high=1e9)
+        start_equity = st.number_input("Starting equity $", 1000.0, 1e9, step=1000.0, key="risk::start_equity",
                                        help="Simulated account size at the first bar.")
-        sizing = st.selectbox("Position sizing", ["percent_equity", "risk_percent"],
+        prof.prep("risk::sizing", "percent_equity", choices=["percent_equity", "risk_percent"])
+        sizing = st.selectbox("Position sizing", ["percent_equity", "risk_percent"], key="risk::sizing",
                               format_func=lambda s: {"percent_equity": "% of equity", "risk_percent": "% risk to stop"}[s],
                               disabled=use_strat_exits and "sizing" in strat_exits,
                               help="% of equity: put a fixed share of the account into each trade. % risk to stop: "
                                    "size so that hitting the stop loses that % of equity (needs a stop).")
-        pct = st.slider("% of equity per trade", 1, 100, 100, disabled=sizing != "percent_equity",
+        prof.prep("risk::pct", 100, low=1, high=100)
+        pct = st.slider("% of equity per trade", 1, 100, key="risk::pct", disabled=sizing != "percent_equity",
                         help="Share of equity used per trade. Never more than the cash available (no leverage).")
-        risk = st.number_input("% of equity risked", 0.1, 10.0, 1.0, 0.1, disabled=sizing != "risk_percent",
+        prof.prep("risk::risk", 1.0, low=0.1, high=10.0)
+        risk = st.number_input("% of equity risked", 0.1, 10.0, step=0.1, key="risk::risk", disabled=sizing != "risk_percent",
                                help="Loss, as % of equity, if the stop is hit.")
-        stop = st.selectbox("Stop loss", list(STOPS), format_func=STOPS.get, disabled=use_strat_exits,
+        prof.prep("risk::stop", "none", choices=list(STOPS))
+        stop = st.selectbox("Stop loss", list(STOPS), key="risk::stop", format_func=STOPS.get, disabled=use_strat_exits,
                             help="Protective stop. A bar that gaps through the stop fills at its open. 'Strategy's own "
                                  "stop level' uses levels the strategy publishes (e.g. opening-range low, Supertrend line).")
-        stop_mult = st.number_input("Stop ATR multiple", 0.1, 20.0, 2.0, 0.1, disabled=use_strat_exits,
+        prof.prep("risk::stop_mult", 2.0, low=0.1, high=20.0)
+        stop_mult = st.number_input("Stop ATR multiple", 0.1, 20.0, step=0.1, key="risk::stop_mult", disabled=use_strat_exits,
                                     help="Stop distance in ATRs from the fill price (ATR stops).")
-        stop_len = st.number_input("Stop ATR length", 2, 200, 14, 1, disabled=use_strat_exits,
+        prof.prep("risk::stop_len", 14, low=2, high=200)
+        stop_len = st.number_input("Stop ATR length", 2, 200, step=1, key="risk::stop_len", disabled=use_strat_exits,
                                    help="ATR lookback for ATR stops and targets.")
-        stop_pct = st.number_input("Stop %", 0.01, 50.0, 2.0, 0.05, disabled=use_strat_exits,
+        prof.prep("risk::stop_pct", 2.0, low=0.01, high=50.0)
+        stop_pct = st.number_input("Stop %", 0.01, 50.0, step=0.05, key="risk::stop_pct", disabled=use_strat_exits,
                                    help="Stop distance as % of the fill price (Fixed % stop).")
-        target = st.selectbox("Profit target", list(TARGETS), format_func=TARGETS.get, disabled=use_strat_exits,
+        prof.prep("risk::target", "none", choices=list(TARGETS))
+        target = st.selectbox("Profit target", list(TARGETS), key="risk::target", format_func=TARGETS.get, disabled=use_strat_exits,
                               help="Take-profit level. If a bar touches both stop and target, the stop is assumed first.")
-        target_pct = st.number_input("Target %", 0.01, 100.0, 4.0, 0.05, disabled=use_strat_exits,
+        prof.prep("risk::target_pct", 4.0, low=0.01, high=100.0)
+        target_pct = st.number_input("Target %", 0.01, 100.0, step=0.05, key="risk::target_pct", disabled=use_strat_exits,
                                      help="Target distance as % of the fill price.")
-        target_mult = st.number_input("Target ATR multiple", 0.1, 50.0, 4.0, 0.1, disabled=use_strat_exits,
+        prof.prep("risk::target_mult", 4.0, low=0.1, high=50.0)
+        target_mult = st.number_input("Target ATR multiple", 0.1, 50.0, step=0.1, key="risk::target_mult", disabled=use_strat_exits,
                                       help="Target distance in ATRs from the fill price.")
-        max_bars = st.number_input("Time exit after N bars (0 = off)", 0, 10000, 0, 1, disabled=use_strat_exits,
+        prof.prep("risk::max_bars", 0, low=0, high=10000)
+        max_bars = st.number_input("Time exit after N bars (0 = off)", 0, 10000, step=1, key="risk::max_bars", disabled=use_strat_exits,
                                    help="Close any trade after this many bars, at the next open.")
-        slippage = st.number_input("Slippage (bps per side)", 0.0, 100.0, 1.0, 0.5,
+        prof.prep("risk::slippage", 1.0, low=0.0, high=100.0)
+        slippage = st.number_input("Slippage (bps per side)", 0.0, 100.0, step=0.5, key="risk::slippage",
                                    help="Price penalty on every fill, in basis points (1 bp = 0.01%).")
-        commission = st.number_input("Commission $/share", 0.0, 1.0, 0.0, 0.001, format="%.3f",
+        prof.prep("risk::commission", 0.0, low=0.0, high=1.0)
+        commission = st.number_input("Commission $/share", 0.0, 1.0, step=0.001, key="risk::commission", format="%.3f",
                                      help="Per-share commission on each fill. Alpaca charges none for stocks.")
-        fractional = st.checkbox("Fractional shares", value=False,
+        prof.prep("risk::fractional", False)
+        fractional = st.checkbox("Fractional shares", key="risk::fractional",
                                  help="Allow fractional share quantities in the backtest.")
-        eod_flat = st.checkbox("Flat at end of each day (intraday)", value=False, disabled=not intraday,
+        prof.prep("risk::eod_flat", False)
+        eod_flat = st.checkbox("Flat at end of each day (intraday)", key="risk::eod_flat", disabled=not intraday,
                                help="Close any position at the last bar of each session; no overnight holding.")
+
+    prof.flush()
+    st.caption(f"💾 Saved automatically in `strategy_settings/{profiles.path_for(strategy.name).name}`")
+    st.button("↺ Reset this strategy's settings", on_click=prof.reset, width="stretch",
+              help="Go back to the defaults for this strategy. Symbol, timeframe and dates stay as they are.")
+    if profiles.last_error:
+        st.warning(profiles.last_error)
+        profiles.last_error = ""
 
 settings = Settings(start_equity=start_equity, direction=direction, sizing=sizing, percent_equity=float(pct),
                     risk_percent=risk, stop=stop, stop_atr_mult=stop_mult, stop_atr_len=int(stop_len),
@@ -534,9 +600,11 @@ with tab_replay:
         if c2.button("⏮ Reset", width="stretch", help="Jump back to the first bar after the warmup."):
             ss.replay_i, ss.playing = min_i, False
             st.rerun()
-        speed = c3.select_slider("Bars per tick", [1, 2, 5, 10, 25, 50], value=5, key="replay_speed",
+        prof.prep("replay_speed", 5, choices=[1, 2, 5, 10, 25, 50])
+        prof.prep("replay_window", 300, choices=[100, 200, 300, 500, 1000])
+        speed = c3.select_slider("Bars per tick", [1, 2, 5, 10, 25, 50], key="replay_speed",
                                  help="How many bars each playback step advances.")
-        window = c4.select_slider("Visible bars", [100, 200, 300, 500, 1000], value=300, key="replay_window",
+        window = c4.select_slider("Visible bars", [100, 200, 300, 500, 1000], key="replay_window",
                                   help="How many of the most recent bars the replay chart shows.")
 
         @st.fragment(run_every=0.6 if ss.get("playing") else None)
@@ -620,12 +688,14 @@ with tab_live:
         if blocked:
             st.error(blocked)
         c1, c2, c3, c4 = st.columns(4)
-        lookback = c1.number_input("Bars of history", 100, 5000, max(500, warm + 100) if df is not None else 500, 50,
-                                   key="live_lookback",
+        prof.prep("live_lookback", min(5000, max(500, warm + 100)) if df is not None else 500, low=100, high=5000, auto=True)
+        prof.prep("live_refresh", 30 if intraday else 300, low=5, high=600, auto=True)
+        prof.prep("live_qty", 10, low=1, high=100_000)
+        lookback = c1.number_input("Bars of history", 100, 5000, step=50, key="live_lookback",
                                    help="Bars the strategy is recomputed on at each check. Must cover the warmup.")
-        refresh = c2.number_input("Check every (s)", 5, 600, 30 if intraday else 300, 5, key="live_refresh",
+        refresh = c2.number_input("Check every (s)", 5, 600, step=5, key="live_refresh",
                                   help="How often to poll Alpaca for a newly closed bar.")
-        order_qty = c3.number_input("Order size (shares)", 1, 100_000, 10, 1, key="live_qty",
+        order_qty = c3.number_input("Order size (shares)", 1, 100_000, step=1, key="live_qty",
                                     help="Shares per entry (long or short). Exits close the whole position.")
         sync = c4.checkbox("Sync position on start", value=False, key="live_sync",
                            help="Off: only act on signals that appear after you press Start. On: if the strategy "
@@ -848,3 +918,5 @@ with tab_data:
         except Exception as e:                               # folder missing, locked or not writable
             st.warning("The stored files are not available, so the app downloads from Alpaca each time. "
                        f"{str(e).strip().splitlines()[0][:200]}")
+
+prof.flush()

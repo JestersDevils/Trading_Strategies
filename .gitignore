@@ -12,3 +12,6 @@ strategy_app/models/lstm/*_60min.*
 
 # Downloaded market data
 strategy_app/market_data/
+
+# Your saved choices for each strategy
+strategy_app/strategy_settings/
