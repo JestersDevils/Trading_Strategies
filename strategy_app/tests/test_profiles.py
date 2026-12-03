@@ -287,8 +287,16 @@ def test_live_trading_takes_new_settings_at_the_next_bar():
             put(at, "source", "Alpaca")
             put(at, "live_lookback", 300)
             put(at, "live_place", True)
-            next(b for b in at.button if b.label == "▶ Start").click()
+            def look():
+                """(banner text, Start button, Stop button)"""
+                return (next(m.value for m in at.markdown if 'class="live-banner"' in m.value),
+                        *(next(b for b in at.button if b.key == k) for k in ("live_start_btn", "live_stop_btn")))
+            text, start, stop = look()
+            assert "IS STOPPED" in text and not start.disabled and stop.disabled
+            start.click()
             ok(at.run())
+            text, start, stop = look()
+            assert "IS RUNNING" in text and "orders ON" in text and start.disabled and not stop.disabled, text
             assert at.session_state["live"]["running"] and not st["orders"]
 
             def bar(n):
@@ -315,6 +323,23 @@ def test_live_trading_takes_new_settings_at_the_next_bar():
             put(at, "symbol", "AAPL")
             bar(208)
             assert any("paused" in x.value for x in at.warning) and len(st["orders"]) == 2
+            text, start, stop = look()
+            assert "IS PAUSED" in text and start.label == "⟳ Restart" and not start.disabled and not stop.disabled
+            put(at, "source", "Demo (synthetic)")
+            assert any("IS PAUSED" in m.value for m in at.markdown)
+            put(at, "source", "Alpaca")
+            look()[1].click()
+            ok(at.run())
+            assert "IS RUNNING" in look()[0]
+            with mock.patch.object(alp, "market_is_open", side_effect=RuntimeError("<b>no internet</b>")):
+                ok(at.run())
+                assert "HAS A PROBLEM" in look()[0] and "<b>no internet" not in look()[0]
+            ok(at.run())
+            assert "IS RUNNING" in look()[0], "recovers by itself"
+            look()[2].click()
+            ok(at.run())
+            text, start, stop = look()
+            assert "IS STOPPED" in text and not start.disabled and stop.disabled and len(st["orders"]) == 2
 
 
 if __name__ == "__main__":

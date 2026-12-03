@@ -5,6 +5,7 @@ Run:  streamlit run strategy_app/app.py
 """
 from __future__ import annotations
 
+import html
 import os
 import re
 import subprocess
@@ -31,8 +32,23 @@ from charts import build_figure                           # noqa: E402
 from engine import Settings, backtest                     # noqa: E402
 from strategies import REGISTRY, Signals                  # noqa: E402
 
-st.set_page_config(page_title="Strategy Lab", page_icon="📈", layout="wide")
 ss = st.session_state
+ss.setdefault("live", {"running": False, "last_bar": None, "last_target": None, "desired": None,
+                       "log": [], "key": None, "stop_order_id": None})
+LIVE_ON = ss.live["running"]
+st.set_page_config(page_title="▶ LIVE ON · Strategy Lab" if LIVE_ON else "Strategy Lab",      # browser tab
+                   page_icon="🟢" if LIVE_ON else "📈", layout="wide")
+st.markdown("""<style>
+.st-key-live_start_btn button:disabled {background:#9e9e9e !important; border-color:#9e9e9e !important;
+    color:#eeeeee !important; opacity:1 !important; cursor:not-allowed;}
+.st-key-live_start_btn button:not(:disabled) {background:#2e7d32 !important; border-color:#2e7d32 !important;
+    color:#ffffff !important;}
+.st-key-live_stop_btn button:not(:disabled) {background:#d32f2f !important; border-color:#d32f2f !important;
+    color:#ffffff !important; font-weight:700;}
+.st-key-live_stop_btn button:not(:disabled):hover {background:#b71c1c !important; border-color:#b71c1c !important;}
+.live-banner {padding:.7rem 1rem; border-radius:.5rem; color:#fff; font-size:1.1rem; margin-bottom:.5rem;}
+.live-banner b {font-size:1.25rem;}
+</style>""", unsafe_allow_html=True)
 
 DIRECTIONS = {"long": "Long only", "short": "Short only", "both": "Long & short"}
 STOPS = {"none": "None", "strategy": "Strategy's own stop level", "atr": "Fixed ATR stop",
@@ -546,6 +562,7 @@ def start_training(symbols: list[str]):
     job["symbols"] = symbols
 
 
+live_banner_box = st.container()
 tab_bt, tab_replay, tab_live, tab_train, tab_data = st.tabs(
     ["📊 Backtest", "⏯️ Replay", "🔴 Live paper", "🧠 Train", "🗂️ Data"])
 
@@ -693,9 +710,9 @@ def reconcile(tc, want: int, qty: float):
 
 
 with tab_live:
-    ss.setdefault("live", {"running": False, "last_bar": None, "last_target": None, "desired": None,
-                           "log": [], "key": None, "stop_order_id": None})
+    live_paused = ""
     if source != "Alpaca" or not keys_ok():
+        live_paused = "it needs the Alpaca data source and your Alpaca keys"
         st.info("Live paper mode needs Alpaca keys and the Alpaca data source (sidebar).")
     else:
         st.markdown(f"#### {symbol} · {tf} · {strategy.name} · {DIRECTIONS[direction]}")
@@ -738,20 +755,28 @@ with tab_live:
         detail_key = (tuple(sorted(live_params.items())), direction, str(settings), ss.feed, regular, int(lookback))
 
         b1, b2, _ = st.columns([1, 1, 4])
-        if b1.button("▶ Start" if not ss.live["running"] else "⟳ Restart", type="primary", width="stretch",
-                     disabled=bool(blocked),
-                     help="Start (or restart) the polling loop with the current settings."):
-            ss.live.update(running=True, last_bar=None, last_target=None, desired=None, key=config_key, detail=detail_key)
+        running = ss.live["running"]
+        mismatch = running and ss.live["key"] != config_key
+        label = "▶ Start" if not running else ("⟳ Restart" if mismatch else "▶ Running…")
+        if b1.button(label, type="primary", width="stretch", disabled=bool(blocked) or (running and not mismatch),
+                     key="live_start_btn",
+                     help="Grey while live trading is running. Press Stop first to start over."):
+            ss.live.update(running=True, last_bar=None, last_target=None, desired=None, key=config_key, detail=detail_key,
+                           checked=None, error="", since=time.time())
             live_log(f"Started {strat_name} on {symbol} {tf} ({DIRECTIONS[direction]})")
-        if b2.button("■ Stop", width="stretch", disabled=not ss.live["running"],
-                     help="Stop polling. Open paper positions are left as they are."):
+            st.rerun()                                       # redraw the buttons and the banner at once
+        if b2.button("■ Stop", width="stretch", disabled=not running, key="live_stop_btn",
+                     help="Stop live trading. Open paper positions are left as they are."):
             ss.live["running"] = False
             live_log("Stopped")
-        if ss.live["running"]:
-            if ss.live["key"] != config_key:
+            st.rerun()
+        if running:
+            if mismatch:
+                live_paused = "the symbol, timeframe, strategy, model or Alpaca key changed"
                 st.warning("Live trading is paused: the symbol, timeframe, strategy, model or Alpaca key changed. "
                            "Press Restart to trade the new one, or change it back.")
             elif blocked:
+                live_paused = "this strategy can't trade live with these settings (see the Live paper tab)"
                 st.warning("Live trading is paused until the problem above is fixed.")
 
         @st.fragment(run_every=float(refresh) if ss.live["running"] else None)
@@ -769,7 +794,8 @@ with tab_live:
                 acct = alp.account_summary(tc)
                 held = alp.position_qty(tc, symbol)
             except Exception as e:
-                st.error(f"Alpaca trading API error: {friendly_error(e)}")
+                lv["error"] = f"Alpaca trading API error: {friendly_error(e)}"
+                st.error(lv["error"])
                 return
             m = st.columns(6)
             m[0].metric("Paper equity", f"${acct['Equity']:,.0f}", help="Alpaca paper account equity.")
@@ -789,13 +815,15 @@ with tab_live:
                 bars = alp.fetch_bars(alp.data_client(ss.api_key, ss.api_secret), symbol, tf, start, None,
                                       ss.feed, regular)
             except Exception as e:
-                st.error(f"Data request failed: {friendly_error(e)}")
+                lv["error"] = f"Data request failed: {friendly_error(e)}"
+                st.error(lv["error"])
                 return
             bars = alp.drop_incomplete_last_bar(bars, tf)
             if anchor is None:
                 bars = bars.iloc[-int(lookback):]
             if len(bars) < 30:
-                st.warning("Not enough closed bars yet.")
+                lv["error"] = "Not enough closed bars yet."
+                st.warning(lv["error"])
                 return
             live_settings = replace(settings, eod_flat=False)
             s_live, r_live = run_strategy(bars, strategy, live_params, live_settings,
@@ -806,6 +834,7 @@ with tab_live:
 
             if lv["running"] and lv["key"] == config_key and not blocked:
                 try:
+                    lv["error"] = ""
                     changed = lv["detail"] != detail_key
                     new_bar = last_bar != lv["last_bar"]
                     if lv["last_bar"] is None:
@@ -844,8 +873,10 @@ with tab_live:
                     lv["last_bar"] = last_bar
                     if not changed:                          # waiting settings must not count as a signal
                         lv["last_target"] = target
+                    lv["checked"] = time.time()
                 except Exception as e:
-                    live_log(f"ERROR {friendly_error(e)}")
+                    lv["error"] = friendly_error(e)
+                    live_log(f"ERROR {lv['error']}")
 
             if lv["running"] and lv["key"] == config_key and not blocked and lv["detail"] != detail_key:
                 st.info("New settings are waiting. Live trading uses them when the next bar closes.")
@@ -875,6 +906,34 @@ with tab_live:
                 co.caption(f"Could not load orders: {friendly_error(e)}")
 
         live_view()
+
+
+@st.fragment(run_every=2.0 if ss.live["running"] else None)
+def live_banner():
+    """Across the top of every tab: is live trading running right now?"""
+    lv = ss.live
+    if not lv["running"]:
+        color, head, text = "#616161", "■ LIVE TRADING IS STOPPED", "Press Start in the Live paper tab to run it."
+    else:
+        what = f"{lv['key'][2]} on {lv['key'][0]} ({lv['key'][1]})"
+        orders = "Paper orders ON" if ss.get("live_place") else "Paper orders OFF (watching only)"
+        seen = lv.get("checked")
+        check = f"Last check {datetime.fromtimestamp(seen):%H:%M:%S}" if seen else "First check is under way"
+        late = time.time() - (seen or lv.get("since") or 0) > 3 * float(ss.get("live_refresh") or 60) + 30
+        if live_paused:
+            color, head, text = "#e65100", "⏸ LIVE TRADING IS PAUSED", f"{what}. Reason: {live_paused}."
+        elif lv.get("error"):
+            color, head, text = "#b71c1c", "⚠ LIVE TRADING HAS A PROBLEM", f"{what}. {lv['error']} {check}. Still trying."
+        elif late:
+            color, head, text = "#b71c1c", "⚠ LIVE TRADING IS NOT RESPONDING", f"{what}. {check}. Press Stop, then Start."
+        else:
+            color, head, text = "#2e7d32", "● LIVE TRADING IS RUNNING", f"{what} · {orders} · {check}"
+    st.markdown(f'<div class="live-banner" style="background:{color}"><b>{head}</b><br>{html.escape(text)}</div>',
+                unsafe_allow_html=True)
+
+
+with live_banner_box:
+    live_banner()
 
 
 # =========================================================================== train tab
