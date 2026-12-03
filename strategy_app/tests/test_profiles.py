@@ -14,6 +14,7 @@ sys.path.insert(0, str(APP))
 import combine as cb                                 # noqa: E402
 import profiles                                      # noqa: E402
 import settings                                      # noqa: E402
+import store                                         # noqa: E402
 from strategies import REGISTRY                      # noqa: E402
 from streamlit.testing.v1 import AppTest             # noqa: E402
 
@@ -29,10 +30,13 @@ class Lab:
         cfg = {k: dict(v) for k, v in settings.DEFAULTS.items()}
         self.p = mock.patch.object(settings, "load", lambda: {**{k: dict(v) for k, v in cfg.items()}, "error": None})
         self.p.start()
+        self.f = mock.patch.object(store, "folder", lambda: Path(self.tmp.name) / "market_data")   # never the real prices
+        self.f.start()
         return self
 
     def __exit__(self, *a):
         self.p.stop()
+        self.f.stop()
         profiles.FOLDER = self.old
         self.tmp.cleanup()
 
