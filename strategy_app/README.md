@@ -21,13 +21,40 @@ are never committed. The app picks up edits within a few seconds. You can also t
 keys blank, the `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` environment variables are used.
 Every input has a tooltip (the ⓘ next to it) explaining what it does.
 
+## Interactive Brokers paper trading
+
+Pick **Interactive Brokers** as the data source to get prices from, and run live paper trading through, your
+Interactive Brokers **paper** account instead of Alpaca.
+
+1. Start TWS (or IB Gateway) and log in with your **paper** login.
+2. In TWS: Configure > API > Settings > tick **Enable ActiveX and Socket Clients**. Paper TWS listens on port 7497,
+   paper IB Gateway on 4002.
+3. In the app's **Interactive Brokers connection** panel, check the host, port, client ID and (optionally) your paper
+   account number (starts with DU), press **🔌 Test connection**, then **💾 Save to settings**. They are stored under
+   `[ib]` in the git-ignored `settings.toml`, never in git.
+
+Everything on the Live paper tab works the same way with either broker: several stocks, trading at any hour, full error
+reasons, the trade history, and the broker as the golden source after an error. Differences:
+
+- Orders are refused for any account that is not a paper account.
+- When Interactive Brokers refuses an order, its whole reason and error code are shown (Alpaca does not always give one).
+- Without a live quote subscription Interactive Brokers sends no quotes, so limit prices outside regular hours are set
+  from the last bar's close. Prices may also be about 15 minutes late without a market data subscription.
+- Interactive Brokers bars cover 4 am – 8 pm; the overnight-bars option is Alpaca only. Overnight orders go to IB's
+  OVERNIGHT venue.
+- The trade history shows working orders and the orders Interactive Brokers still lists as completed (a few days).
+- Model training (Train tab) still uses Alpaca.
+
+The project also lists Interactive Brokers' MCP server (`https://api.ibkr.com/v1/api/mcp-public`) in `.mcp.json`, so
+Claude Code can look up your IBKR account while you work. That is separate from the app: the app trades through TWS.
+
 ## Tabs
 
 | Tab | What it does |
 |---|---|
 | Backtest | Metrics, price chart with indicator overlays, buy / sell / short / cover markers, stop and target lines, indicator panels, equity vs buy & hold, trade list (CSV download). |
 | Replay | Steps through the history bar by bar (play, pause, or drag the slider). Each step only uses bars up to that point, so you see what the strategy knew at the time. |
-| Live paper | Runs one strategy on one or more stocks at once. Polls Alpaca, evaluates the strategy on each **closed** bar of every stock and, if you switch it on, sends orders to your paper account when a stock's target position changes. Shows paper equity, a table of every stock's position and signal, a chart of the stock you pick, the event log and recent orders. |
+| Live paper | Runs one strategy on one or more stocks at once. Polls Alpaca, evaluates the strategy on each **closed** bar of every stock and, if you switch it on, sends orders to your paper account when a stock's target position changes. Shows paper equity, a table of every stock's position and signal, any trade errors with Alpaca's full reason, the event log and the trade history of every order in the account. |
 | Data | The raw bars, with a CSV download. |
 
 ## Sidebar
@@ -112,6 +139,12 @@ range, the Brownian day trader) still trade only in regular hours.
   it at a fresh price if it has not filled after **Re-price after** seconds. Nothing is sent on weekends and market
   holidays. Stop-entry orders only work in regular hours. Turn it off and orders sent outside regular hours wait for
   the 9:30 open, as before.
+- **Trade errors** show Alpaca's whole reason (HTTP status, Alpaca's error code, message and every detail it sends, such
+  as the buying power). Orders Alpaca accepts and rejects later are reported too, though Alpaca gives no reason for
+  those. After any trade error the app reads that stock's position and open orders again from Alpaca, and where they
+  differ from what the app expected, **Alpaca wins**: the app's target becomes the position Alpaca holds, so a refused
+  order is not sent again on every bar. While one of the app's orders is still open, it waits for it to finish first.
+- **Trade history** lists every order in the paper account (the newest 500), for all stocks, with who sent it.
 - Orders are off until you turn on the toggle. By default it only acts on signals that appear *after* you press Start.
   **Sync position on start** makes it take the strategy's current position immediately.
 - A reversal takes two polls: close the old position, then open the new one once the close has filled.
@@ -119,8 +152,16 @@ range, the Brownian day trader) still trade only in regular hours.
 - Stops and targets are checked on closed bars and acted on with market orders, not left as resting orders at Alpaca.
   Stop-entry strategies get a real stop order for the next bar, cancelled if it has not filled by then.
 - Short selling needs a margin-enabled paper account and a shortable symbol.
-- The loop runs only while the browser tab is open, and rebuilds the strategy state each poll from the last
-  *N* bars (**Bars of history**).
+- **Keeps running without the page.** Live trading runs inside the app's server, not the browser tab, so refreshing,
+  closing or reopening the page does not stop it; the reopened page picks up the same run. It stops only when you
+  press **Stop** or close the app server (`run_app.bat`). Each poll rebuilds the strategy state from the last *N* bars
+  (**Bars of history**).
+- **Live / stopped status is always shown**: a banner pinned to the top of every tab (green when running, orange when
+  paused, red when it has a problem or stops responding, grey when stopped) and a badge in the sidebar, both refreshed every 2 seconds.
+- **Alerts** for every order the app sends, every fill, and every trade error: a sound (one short beep when sent,
+  a rising pair when filled, a low pair for an error), a Windows notification (works with the page closed) and a
+  pop-up on the page (errors stay until you close them). Turn the sound or Windows notifications off with the
+  toggles on the Live tab; **Test alert** plays all three. Bursts of many events at once are merged into one alert.
 - Free Alpaca accounts get the IEX feed (real-time, IEX volume only). SIP needs a paid plan for the most recent 15 minutes.
 
 ## Strategies

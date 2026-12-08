@@ -9,6 +9,16 @@ secret_key = ""
 # "iex" (free, real-time, IEX exchange only) or "sip" (all exchanges; recent 15 min need a paid plan)
 feed = "iex"
 
+[ib]
+# Interactive Brokers paper trading, through TWS or IB Gateway running on this computer.
+# In TWS: log in with your PAPER login, then Configure > API > Settings > tick 'Enable ActiveX and Socket Clients'.
+# Port: 7497 = paper TWS, 4002 = paper IB Gateway. The client id must differ from other programs using the same TWS.
+# Account: your paper account number (starts with DU). Leave empty to use the first account in the login.
+host = "127.0.0.1"
+port = 7497
+client_id = 27
+account = ""
+
 [defaults]
 # What the app opens with
 symbol = "SPY"

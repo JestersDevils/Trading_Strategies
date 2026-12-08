@@ -15,7 +15,7 @@ from datetime import date
 from pathlib import Path
 
 FOLDER = Path(__file__).resolve().parent / "strategy_settings"
-NEVER = {"api_key", "api_secret", "live_place", "live_sync"}       # keys, and switches that can send orders
+NEVER = {"api_key", "api_secret", "ib_host", "ib_port", "ib_client_id", "ib_account", "live_place", "live_sync"}       # keys, and switches that can send orders
 last_error = ""
 
 

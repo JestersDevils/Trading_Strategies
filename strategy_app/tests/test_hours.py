@@ -101,7 +101,7 @@ def test_live_orders_outside_regular_hours():
                  open_orders=lambda *a, **k: list(st["open"]), submit_any_hours=any_hours,
                  submit_market=mock.Mock(side_effect=AssertionError("no market orders after hours")),
                  cancel_order=lambda tc, oid: (st["cancelled"].append(oid), st["open"].clear()),
-                 latest_quote=lambda *a: (99.0, 100.0), recent_orders=lambda *a, **k: pd.DataFrame())
+                 latest_quote=lambda *a: (99.0, 100.0), order_list=lambda *a, **k: [])
     with Lab() as lab, mock.patch.multiple(alp, **fakes):
         at_ = lab.app()
         s = current(at_)

@@ -4,6 +4,7 @@ Keys are only ever passed in from the app's session; this module writes nothing 
 """
 from __future__ import annotations
 
+import json
 import time as _time
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -291,6 +292,61 @@ def order_age(order) -> float:
     """Seconds since the order was submitted."""
     when = getattr(order, "submitted_at", None) or getattr(order, "created_at", None)
     return (datetime.now(timezone.utc) - pd.Timestamp(when).to_pydatetime()).total_seconds() if when else 0.0
+
+
+class OrderFailed(Exception):
+    """An order Alpaca refused. `what` says which order, `reason` is everything Alpaca said about it."""
+
+    def __init__(self, what: str, reason: str):
+        super().__init__(f"{what}: {reason}")
+        self.what, self.reason = what, reason
+
+
+def error_text(e: Exception) -> str:
+    """The whole reason for an error, as Alpaca gave it: HTTP status, Alpaca's code, message and every other detail."""
+    raw = str(e).strip()
+    status = None
+    try:
+        status = getattr(e, "status_code", None)
+    except Exception:
+        pass
+    try:
+        body = json.loads(raw)
+    except (ValueError, TypeError):
+        body = None
+    if isinstance(body, dict):
+        parts = [f"HTTP {status}" if status else "", f"Alpaca code {body['code']}" if body.get("code") else ""]
+        text = " · ".join(p for p in parts if p)
+        text = (text + ": " if text else "") + str(body.get("message", "")).strip()
+        extra = {k: v for k, v in body.items() if k not in ("code", "message")}
+        if extra:
+            text += " (" + ", ".join(f"{k} = {v}" for k, v in extra.items()) + ")"
+        return text
+    return (f"HTTP {status}: " if status else "") + (raw or type(e).__name__)
+
+
+def order_list(tc: TradingClient, limit: int = 500) -> list:
+    """The account's most recent orders for every stock, newest first (Alpaca returns at most 500)."""
+    return tc.get_orders(GetOrdersRequest(status=QueryOrderStatus.ALL, limit=limit, direction="desc"))
+
+
+def orders_table(orders: list) -> pd.DataFrame:
+    def when(x):
+        return pd.Timestamp(x).tz_convert(NY).strftime("%Y-%m-%d %H:%M:%S") if x else None
+
+    def val(x):
+        return getattr(x, "value", x)
+
+    def num(x):
+        return float(x) if x not in (None, "") else None
+    rows = [{"Submitted": when(o.submitted_at or o.created_at), "Stock": o.symbol, "Side": val(o.side),
+             "Type": val(o.order_type or o.type), "Shares": num(o.qty), "Filled": num(o.filled_qty),
+             "Avg price": num(o.filled_avg_price), "Limit": num(o.limit_price), "Stop": num(o.stop_price),
+             "Hours": "extended" if o.extended_hours else "regular", "Status": val(o.status),
+             "Filled at": when(o.filled_at), "Sent by": "this app" if is_ours(o) else "you / other",
+             "Order id": str(o.id)} for o in orders]
+    return pd.DataFrame(rows, columns=["Submitted", "Stock", "Side", "Type", "Shares", "Filled", "Avg price", "Limit",
+                                       "Stop", "Hours", "Status", "Filled at", "Sent by", "Order id"])
 
 
 def recent_orders(tc: TradingClient, symbol: str, limit: int = 20) -> pd.DataFrame:

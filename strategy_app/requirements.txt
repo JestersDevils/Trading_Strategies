@@ -1,4 +1,5 @@
 alpaca-py>=0.45
+ib_async>=2.1         # Interactive Brokers (TWS / IB Gateway)
 duckdb>=1.1
 numpy>=2.0
 pandas>=2.2

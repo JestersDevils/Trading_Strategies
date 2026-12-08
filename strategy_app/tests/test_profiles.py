@@ -32,9 +32,21 @@ class Lab:
         self.p.start()
         self.f = mock.patch.object(store, "folder", lambda: Path(self.tmp.name) / "market_data")   # never the real prices
         self.f.start()
+        # Live trading: a fresh engine, checked once per page run instead of in its own thread, and no real beeps.
+        import live_engine
+        import notify
+        live_engine.reset()
+        self.e = mock.patch.object(live_engine, "THREADED", False)
+        self.n = mock.patch.object(notify, "notify", lambda *a, **k: None)
+        self.e.start()
+        self.n.start()
         return self
 
     def __exit__(self, *a):
+        import live_engine
+        live_engine.reset()
+        self.e.stop()
+        self.n.stop()
         self.p.stop()
         self.f.stop()
         profiles.FOLDER = self.old
@@ -270,7 +282,7 @@ def test_live_trading_takes_new_settings_at_the_next_bar():
                  account_summary=lambda tc: {"Equity": 1.0, "Buying power": 1.0}, all_positions=lambda tc: {"SPY": st["held"]},
                  fetch_bars=lambda *a, **k: every.iloc[:st["n"]], drop_incomplete_last_bar=lambda b, tf: b,
                  open_orders=lambda *a, **k: [], submit_market=market, cancel_order=lambda *a: None,
-                 recent_orders=lambda *a, **k: pd.DataFrame())
+                 order_list=lambda *a, **k: [])
     with Lab() as lab, mock.patch.multiple(alp, **fakes):
         at = lab.app()
         s = current(at)
@@ -364,7 +376,7 @@ def test_live_trading_several_stocks_with_settings_on_the_live_page():
                  account_summary=lambda tc: {"Equity": 1.0, "Buying power": 1.0},
                  all_positions=lambda tc: dict(st["held"]), fetch_bars=bars, drop_incomplete_last_bar=lambda b, tf: b,
                  open_orders=lambda *a, **k: [], submit_market=market, cancel_order=lambda *a: None,
-                 recent_orders=lambda *a, **k: pd.DataFrame())
+                 order_list=lambda *a, **k: [])
     with Lab() as lab, mock.patch.multiple(alp, **fakes):
         at = lab.app()
         put(at, "settings_on_live", True)

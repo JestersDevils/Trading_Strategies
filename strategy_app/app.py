@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
@@ -25,7 +24,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import combine as cb                                      # noqa: E402
 import data as alp                                        # noqa: E402
-import live as live_rules                                 # noqa: E402
+import ibkr                                               # noqa: E402
+import live_engine                                        # noqa: E402
+import notify                                             # noqa: E402
 import profiles                                           # noqa: E402
 import store                                              # noqa: E402
 import settings as app_settings                           # noqa: E402
@@ -34,9 +35,9 @@ from engine import Settings, backtest                     # noqa: E402
 from strategies import REGISTRY, Signals                  # noqa: E402
 
 ss = st.session_state
-ss.setdefault("live", {"running": False, "last_bar": None, "last_target": None, "desired": None,
-                       "log": [], "key": None, "stop_order_id": None})
-LIVE_ON = ss.live["running"]
+eng = live_engine.get()                                    # live trading runs here, apart from this page
+ss["live"] = eng.state
+LIVE_ON = eng.state["running"]
 st.set_page_config(page_title="▶ LIVE ON · Strategy Lab" if LIVE_ON else "Strategy Lab",      # browser tab
                    page_icon="🟢" if LIVE_ON else "📈", layout="wide")
 st.markdown("""<style>
@@ -49,8 +50,40 @@ st.markdown("""<style>
 .st-key-live_stop_btn button:not(:disabled):hover {background:#b71c1c !important; border-color:#b71c1c !important;}
 .live-banner {padding:.7rem 1rem; border-radius:.5rem; color:#fff; font-size:1.1rem; margin-bottom:.5rem;}
 .live-banner b {font-size:1.25rem;}
+.st-key-live_status_bar {position:sticky; top:3.75rem; z-index:999;}
+.live-badge {padding:.45rem .7rem; border-radius:.5rem; color:#fff; font-weight:700; text-align:center;}
 </style>""", unsafe_allow_html=True)
 
+def live_status() -> tuple[str, str, str]:
+    """(colour, headline, details) of live trading right now, read from the background engine."""
+    lv = eng.state
+    if not lv["running"]:
+        return "#616161", "■ LIVE TRADING IS STOPPED", "Press Start in the Live paper tab to run it."
+    what = lv["label"]
+    orders = "Paper orders ON" if lv["place"] else "Paper orders OFF (watching only)"
+    seen = lv.get("checked")
+    check = f"Last check {datetime.fromtimestamp(seen):%H:%M:%S}" if seen else "First check is under way"
+    late = time.time() - (seen or lv.get("since") or 0) > 3 * float(lv.get("refresh") or 60) + 30
+    if lv["paused"]:
+        return "#e65100", "⏸ LIVE TRADING IS PAUSED", f"{what}. Reason: {lv['paused']}."
+    if lv.get("error"):
+        return "#b71c1c", "⚠ LIVE TRADING HAS A PROBLEM", f"{what}. {lv['error'][:400]} {check}. Still trying."
+    if late:
+        return "#b71c1c", "⚠ LIVE TRADING IS NOT RESPONDING", f"{what}. {check}. Press Stop, then Start."
+    return "#2e7d32", "● LIVE TRADING IS RUNNING", f"{what} · {orders} · {check}"
+
+
+@st.fragment(run_every=2.0)
+def sidebar_badge():
+    """Always on screen: a small live / stopped badge at the top of the sidebar."""
+    color, head, _ = live_status()
+    st.markdown(f'<div class="live-badge" style="background:{color}">{html.escape(head.title())}</div>',
+                unsafe_allow_html=True)
+
+
+IB = "Interactive Brokers"
+SOURCES = ["Alpaca", IB, "Demo (synthetic)"]
+IB_KEYS = {"host": "ib_host", "port": "ib_port", "client_id": "ib_client_id", "account": "ib_account"}
 DIRECTIONS = {"long": "Long only", "short": "Short only", "both": "Long & short"}
 STOPS = {"none": "None", "strategy": "Strategy's own stop level", "atr": "Fixed ATR stop",
          "atr_trailing": "Trailing ATR stop", "percent": "Fixed % stop"}
@@ -81,6 +114,9 @@ def synthetic_bars(tf: str, start: date, end: date, seed: int = 7, hours=(570, 9
 
 @st.cache_data(ttl=3600, show_spinner=False, max_entries=32)
 def cached_bars(_client, symbol, tf, start, end, feed, regular_hours, overnight=False):
+    if feed == ibkr.FEED:                                    # Interactive Brokers: same files, its own feed name
+        return store.get_bars(_client, symbol, tf, start, end, feed, regular_hours,
+                              fetch=lambda a, b: ibkr.fetch_bars(_client, symbol, tf, a, b, feed, False))
     return store.get_bars_any_hours(_client, symbol, tf, start, end, feed, regular_hours, overnight)
 
 
@@ -114,6 +150,37 @@ def friendly_error(e: Exception) -> str:
 
 def keys_ok() -> bool:
     return bool(ss.get("api_key")) and bool(ss.get("api_secret"))
+
+
+def ib_conn() -> dict:
+    """The Interactive Brokers connection details on screen: host, port, client id, account."""
+    return app_settings.ib_connection({"ib": {k: ss.get(key, "") for k, key in IB_KEYS.items()}})
+
+
+def broker_ready() -> bool:
+    """Is there enough to reach the chosen broker? (Alpaca: keys. Interactive Brokers: host and port.)"""
+    return bool(ib_conn()["host"]) if ss.get("source") == IB else keys_ok()
+
+
+def clients():
+    """(trading client, data client) for the chosen broker. For Interactive Brokers both are the TWS connection."""
+    if ss.get("source") == IB:
+        sess = ibkr.connect(**ib_conn())
+        return sess, sess
+    return alp.trading_client(ss.api_key, ss.api_secret), alp.data_client(ss.api_key, ss.api_secret)
+
+
+def test_ib_connection():
+    """The 🔌 Test button: connect and say which account it is."""
+    try:
+        sess = ibkr.connect(**ib_conn())
+        acct = sess.account
+        summary = ibkr.account_summary(sess)
+        kind = "a **paper** account" if ibkr.is_paper(acct) else "**NOT a paper account**: trading will be refused"
+        ss["ib_test"] = ("ok" if ibkr.is_paper(acct) else "warn",
+                         f"Connected to account {acct}, {kind}. Equity ${summary['Equity']:,.0f}.")
+    except Exception as e:
+        ss["ib_test"] = ("error", alp.error_text(e))
 
 
 def pkey(strategy, pname):
@@ -242,15 +309,22 @@ def load_settings_into_session(force: bool = False):
                 new = cfg["alpaca"][name]
                 if new and new != old.get(name) and (name != "feed" or new in ("iex", "sip")):
                     ss[key] = new
+            for k, key in IB_KEYS.items():
+                new, old = str(cfg["ib"][k]), str(ss.get("toml_ib", {}).get(k, ""))
+                if new != old:
+                    ss[key] = int(new) if k in ("port", "client_id") and new.isdigit() else new
             ss["settings_msg"] = f"Picked up the changes in {app_settings.PATH.name}."
     ss["toml_stamp"] = when
     if not cfg["error"]:
         ss["toml_alpaca"] = dict(cfg["alpaca"])
+        ss["toml_ib"] = dict(cfg["ib"])
     ss["settings_error"] = cfg["error"]
     if force or "api_key" not in ss:
         ss["api_key"] = cfg["alpaca"]["api_key"]
         ss["api_secret"] = cfg["alpaca"]["secret_key"]
         ss["feed"] = cfg["alpaca"]["feed"] if cfg["alpaca"]["feed"] in ("iex", "sip") else "iex"
+        for k, v in app_settings.ib_connection(cfg).items():
+            ss[IB_KEYS[k]] = v
         if not force:                                        # each strategy remembers its own symbol and timeframe
             ss["symbol"] = cfg["defaults"]["symbol"].upper() or "SPY"
             ss["tf"] = cfg["defaults"]["timeframe"] if cfg["defaults"]["timeframe"] in alp.TIMEFRAMES else "1 Day"
@@ -261,7 +335,7 @@ def load_settings_into_session(force: bool = False):
 
 def save_session_to_settings():
     path = app_settings.save(ss.get("api_key", ""), ss.get("api_secret", ""), ss.get("feed", "iex"),
-                             ss.get("symbol", "SPY"), ss.get("tf", "1 Day"))
+                             ss.get("symbol", "SPY"), ss.get("tf", "1 Day"), ib=ib_conn())
     ss["toml_stamp"] = profiles.stamp(path)
     ss["settings_msg"] = f"Saved to {path}."
 
@@ -277,12 +351,13 @@ picks.open("_last_used")
 picks.prep("settings_on_live", False)
 with st.sidebar:
     st.title("📈 Strategy Lab")
+    sidebar_badge()
     on_live = st.toggle("Settings on the Live page", key="settings_on_live",
                         help="On: every setting moves from this sidebar to the '⚙️ All settings' page inside the "
                              "Live paper tab. Off: they are here in the sidebar.")
 WHERE = "the ⚙️ All settings page of the Live paper tab" if on_live else "the sidebar"
 
-live_banner_box = st.container()
+live_banner_box = st.container(key="live_status_bar")      # pinned to the top while you scroll
 tab_bt, tab_replay, tab_live, tab_train, tab_data = st.tabs(
     ["📊 Backtest", "⏯️ Replay", "🔴 Live paper", "🧠 Train", "🗂️ Data"])
 if on_live:
@@ -367,10 +442,37 @@ with top_box:
             st.success(ss.pop("settings_msg"))
         st.caption(f"Settings file: `{app_settings.PATH}`. Trading always uses the **paper** endpoint.")
 
-    prof.prep("source", "Demo (synthetic)", choices=["Alpaca", "Demo (synthetic)"])
-    source = st.radio("Data source", ["Alpaca", "Demo (synthetic)"], horizontal=True, key="source",
-                      help="Alpaca downloads real bars. Demo generates a random price series so you can try the app "
-                           "without keys.")
+    with st.expander("Interactive Brokers connection", expanded=ss.get("source") == IB and not ss.get("ib_test")):
+        st.caption("Prices and paper trading through **TWS** or **IB Gateway** running on this computer. Log in "
+                   "there with your **paper** login and turn on the API (Configure > API > Settings > 'Enable "
+                   "ActiveX and Socket Clients').")
+        c1, c2 = st.columns([2, 1])
+        c1.text_input("Host", key="ib_host", help="Where TWS / IB Gateway runs. 127.0.0.1 = this computer.")
+        c2.number_input("Port", 1, 65535, step=1, key="ib_port",
+                        help="7497 = paper TWS, 4002 = paper IB Gateway (7496 / 4001 are live and are refused "
+                             "for trading).")
+        c1, c2 = st.columns([1, 2])
+        c1.number_input("Client ID", 0, 999_999, step=1, key="ib_client_id",
+                        help="Any number not used by another program connected to the same TWS.")
+        c2.text_input("Paper account", key="ib_account", type="password",
+                      help="Your paper account number (starts with DU). Leave empty to use the first account in "
+                           "the login.")
+        b1, b2 = st.columns(2)
+        b1.button("🔌 Test connection", on_click=test_ib_connection, width="stretch", key="ib_test_btn",
+                  help="Connect to TWS / IB Gateway and show which account it is.")
+        b2.button("💾 Save to settings", on_click=save_session_to_settings, width="stretch", key="ib_save_btn",
+                  help="Write the connection to strategy_app/settings.toml (git-ignored, stays on this computer).")
+        if ss.get("ib_test"):
+            kind, msg = ss["ib_test"]
+            {"ok": st.success, "warn": st.warning}.get(kind, st.error)(msg)
+        st.caption("Only paper accounts (numbers starting with D) can place orders.")
+
+    prof.prep("source", "Demo (synthetic)", choices=SOURCES)
+    source = st.radio("Data source", SOURCES, horizontal=True, key="source",
+                      help="Alpaca or Interactive Brokers download real bars and run live paper trading. Demo "
+                           "generates a random price series so you can try the app without an account.")
+    bk = ibkr if source == IB else alp                     # the broker's functions: same names for both
+    BROKER = IB if source == IB else "Alpaca"
 
     st.subheader("Market")
     prof.prep("symbol", "SPY")
@@ -397,7 +499,8 @@ with top_box:
     overnight = st.checkbox("Include overnight (8 pm–4 am ET)", disabled=not intraday or regular, key="overnight",
                             help="Add the overnight session from Alpaca's overnight feed (BOATS), for round-the-clock "
                                  "bars Sunday 8 pm to Friday 8 pm. Needs 'Regular hours only' off. On a free data plan "
-                                 "overnight bars are 15 minutes late.") and intraday and not regular
+                                 "overnight bars are 15 minutes late. Alpaca only.") and intraday and not regular \
+        and source != IB
     if intraday and not regular and source == "Alpaca" and ss.get("feed") == "iex":
         st.caption("The IEX feed only has bars from 8 am to 5 pm. Pick the SIP feed (in the Alpaca connection "
                    "settings) for the full 4 am – 8 pm day.")
@@ -558,10 +661,20 @@ def load_data() -> pd.DataFrame | None:
     if source == "Demo (synthetic)":
         hours = (570, 960) if regular or not intraday else ((0, 1440) if overnight else (240, 1200))
         return synthetic_bars(tf, start_d, end_d, hours=hours)
+    start_dt = datetime.combine(start_d, dtime.min, tzinfo=timezone.utc)
+    if source == IB:
+        now = datetime.now(timezone.utc)
+        now = now.replace(minute=now.minute // 10 * 10, second=0, microsecond=0)
+        end_dt = min(datetime.combine(end_d, dtime.max, tzinfo=timezone.utc), now)
+        try:
+            with st.spinner(f"Downloading {symbol} {tf} bars from Interactive Brokers…"):
+                return cached_bars(ibkr.connect(**ib_conn()), symbol, tf, start_dt, end_dt, ibkr.FEED, regular, False)
+        except Exception as e:                               # TWS not running, unknown symbol, pacing...
+            st.error(f"Interactive Brokers request failed: {alp.error_text(e)}")
+            return None
     if not keys_ok():
         st.info(f"Enter your Alpaca API key and secret in {WHERE} (or switch the data source to Demo).")
         return None
-    start_dt = datetime.combine(start_d, dtime.min, tzinfo=timezone.utc)
     # Round "now" down to 10 minutes so reruns hit the cache; SIP on a free plan must lag 15 min.
     now = datetime.now(timezone.utc) - timedelta(minutes=16 if ss.feed == "sip" else 0)
     now = now.replace(minute=now.minute // 10 * 10, second=0, microsecond=0)
@@ -608,7 +721,7 @@ if df is not None:
     with st.spinner(f"Running {strategy.name}…"):
         sig, res = run_strategy(df, strategy, params, settings)
     warm = strategy.warmup(params)
-    label = "demo data" if source != "Alpaca" else f"Alpaca {ss.feed.upper()}"
+    label = {"Alpaca": f"Alpaca {ss.feed.upper()}", IB: "Interactive Brokers"}.get(source, "demo data")
 
 
 # =========================================================================== backtest tab
@@ -621,7 +734,8 @@ with tab_bt:
         if warm >= len(df) - 1:
             st.warning(f"This strategy needs about {warm} bars of warmup but only {len(df)} were loaded, "
                        "so it cannot trade. Extend the date range.")
-        for note in strategy.notes(df, params, symbol, ss.feed, source != "Alpaca", direction):
+        for note in strategy.notes(df, params, symbol, ibkr.FEED if source == IB else ss.feed,
+                                   source == "Demo (synthetic)", direction):
             st.warning(note)
         show_metrics(res.metrics)
         if use_combo:
@@ -716,56 +830,9 @@ with tab_replay:
 
 
 # =========================================================================== live tab
-def live_log(msg: str):
-    ss.live["log"].insert(0, f"{datetime.now():%H:%M:%S}  {msg}")
-    ss.live["log"] = ss.live["log"][:200]
-
-
 MAX_LIVE = 30
-SIDE_TXT = {1: "🟢 LONG", -1: "🔴 SHORT", 0: "⚪ FLAT"}
-
-
-def reconcile(tc, dc, sym: str, want: int, qty: int, held: float, stop_id, session: str, last: float,
-              anytime: bool, cushion: float, reprice: float) -> str:
-    """Move one stock's paper position one step toward `want` (+1 long, 0 flat, -1 short).
-    A reversal takes two polls: close first, then open once the close has filled.
-
-    In regular hours it sends market orders. Outside them, with `anytime` on, it sends day limit orders marked for
-    extended hours, priced `cushion` % past the quote, and re-prices any that have not filled after `reprice` seconds.
-    Returns a short note for the screen, or ''."""
-    if int(np.sign(held)) == want:
-        return ""
-    waiting = alp.open_orders(tc, sym, exclude=stop_id)
-    if waiting:
-        stale = [o for o in waiting if alp.is_ours(o) and "limit" in str(getattr(o, "order_type", "") or getattr(o, "type", ""))
-                 and alp.order_age(o) > reprice]
-        for o in stale:
-            alp.cancel_order(tc, str(o.id))
-            live_log(f"{sym}: limit order @ {o.limit_price} not filled after {reprice:g} s, cancelled; "
-                     "a new one at a fresh price goes out at the next check")
-        if not stale:
-            live_log(f"{sym}: waiting for open orders to fill before sending more")
-        return "waiting for an order to fill"
-    after_hours = session != "regular" and anytime
-    if after_hours and session == "closed":
-        return "market closed (weekend or holiday): the order waits for the next session"
-    close = held != 0
-    side = ("sell" if held > 0 else "buy") if close else ("buy" if want > 0 else "sell")
-    n = abs(held) if close else qty
-    if n < 1 and not close:
-        live_log(f"{sym}: the order size is less than one share at this price, so nothing was sent")
-        return "order size under one share"
-    what = "to close" if close else f"to open {'long' if want > 0 else 'short'}"
-    if after_hours:
-        bid, ask = alp.latest_quote(dc, sym, ss.feed, session)
-        px = alp.limit_for(side, bid, ask, last, cushion)
-        o = alp.submit_any_hours(tc, sym, n, side, session, px)
-        live_log(f"{sym}: ORDER {side} {n:g} {what}, {session} limit @ {px:g} → {getattr(o.status, 'value', o.status)}")
-    else:
-        o = alp.submit_market(tc, sym, n, side)
-        live_log(f"{sym}: ORDER {side} {n:g} {what} → {getattr(o.status, 'value', o.status)}"
-                 + ("" if session == "regular" else " (waits for the 9:30 open)"))
-    return ""
+short_list = live_engine.short_list
+ICONS = {"attempted": "📤", "filled": "✅", "error": "⚠️"}
 
 
 def parse_symbols(text: str) -> tuple[list[str], list[str]]:
@@ -775,17 +842,24 @@ def parse_symbols(text: str) -> tuple[list[str], list[str]]:
     return good, [x for x in names if x not in good]
 
 
-def short_list(names, n: int = 6) -> str:
-    names = list(names)
-    return ", ".join(names) if len(names) <= n else ", ".join(names[:n]) + f" and {len(names) - n} more"
+def test_alerts():
+    notify.notify("filled", "Strategy Lab · Test", "This is how a trade alert looks and sounds.",
+                  sound=bool(ss.get("live_sound")), desktop=bool(ss.get("live_desktop")))
+    st.toast("✅ This is how a trade alert looks on the page.", duration="long")
 
 
+live_cfg = None
+live_paused = ""
 with live_main:
-    live_paused = ""
-    if source != "Alpaca" or not keys_ok():
-        live_paused = "it needs the Alpaca data source and your Alpaca keys"
-        st.info(f"Live paper mode needs Alpaca keys and the Alpaca data source ({WHERE}).")
+    if source == "Demo (synthetic)" or not broker_ready():
+        live_paused = "it needs Alpaca or Interactive Brokers as the data source"
+        st.info(f"Live paper mode needs Alpaca (with your keys) or Interactive Brokers (with TWS running) as the data "
+                f"source ({WHERE}).")
     else:
+        if eng.state["running"] and eng.cfg is not None:     # after a page refresh, show what is really running
+            for k, v in (("live_place", eng.cfg.place), ("live_sync", eng.cfg.sync)):
+                if k not in ss:
+                    ss[k] = v
         head = st.container()
         ctl = live_ctl_box if live_ctl_box is not None else st.container()
         with ctl:
@@ -805,7 +879,7 @@ with live_main:
             lookback = c1.number_input("Bars of history", 100, 5000, step=50, key="live_lookback",
                                        help="Bars the strategy is recomputed on at each check. Must cover the warmup.")
             refresh = c2.number_input("Check every (s)", 5, 600, step=5, key="live_refresh",
-                                      help="How often to poll Alpaca for a newly closed bar.")
+                                      help="How often to check the broker for a newly closed bar.")
             size_by = c3.radio("Order size in", ["Shares", "Dollars"], key="live_size_by", horizontal=True,
                                help="Shares: the same number of shares for every stock. Dollars: the same amount of "
                                     "money in every stock, so pricier stocks get fewer shares.")
@@ -819,13 +893,13 @@ with live_main:
                                           help="Money per entry in each stock, turned into whole shares at the last "
                                                "close. Exits close the whole position.")
                 order_qty = None
-            sync = c5.checkbox("Sync position on start", value=False, key="live_sync",
+            sync = c5.checkbox("Sync position on start", key="live_sync",
                                help="Off: only act on signals that appear after you press Start. On: if the strategy "
                                     "is already long or short in a stock, open that position right away.")
-            place = st.toggle("Place orders on my Alpaca paper account", value=False, key="live_place",
+            place = st.toggle(f"Place orders on my {BROKER} paper account", key="live_place",
                               help="Off: the loop only logs what it would do. On: it sends paper orders.")
             if place:
-                st.warning("Orders will be submitted to your Alpaca **paper** account (no real money).")
+                st.warning(f"Orders will be submitted to your {BROKER} **paper** account (no real money).")
                 if direction != "long":
                     st.caption("Short selling needs a margin-enabled paper account and shortable stocks.")
             a1, a2, a3 = st.columns([2, 1, 1])
@@ -834,7 +908,7 @@ with live_main:
             prof.prep("live_reprice", 60, low=10, high=3600)
             anytime = a1.toggle("Trade at any hour (pre-market, after-hours, overnight)", key="live_anytime",
                                 help="On: trade as soon as a signal appears, any time from Sunday 8 pm to Friday 8 pm "
-                                     "ET. Outside 9:30–4:00 Alpaca only takes limit orders, so the app sends a limit "
+                                     "ET. Outside 9:30–4:00 only limit orders are taken, so the app sends a limit "
                                      "order a little past the current quote. Off: orders sent outside regular hours "
                                      "wait for the 9:30 open.")
             cushion = a2.number_input("Limit cushion %", 0.0, 10.0, step=0.1, key="live_cushion", disabled=not anytime,
@@ -846,13 +920,22 @@ with live_main:
                                            "again at a fresh price.")
             if anytime:
                 st.caption("Outside regular hours prices move more and fewer shares trade, so orders may fill at "
-                           "worse prices or only in part. Stop-entry orders only work in regular hours. Overnight "
-                           "trading needs a stock Alpaca marks as overnight-tradable.")
+                           "worse prices or only in part. Stop-entry orders only work in regular hours.")
+            n1, n2, n3 = st.columns([1, 1, 1])
+            prof.prep("live_sound", True)
+            prof.prep("live_desktop", True)
+            sound = n1.toggle("🔊 Sound on trades", key="live_sound",
+                              help="A beep on this computer when an order is sent (one high beep), filled (two rising "
+                                   "beeps) or has an error (two low tones). Plays even when this page is closed.")
+            desktop = n2.toggle("🔔 Windows notifications", key="live_desktop",
+                                help="A Windows notification for every order sent, filled or refused, even when this "
+                                     "page is closed. The page also shows a pop-up while it is open.")
+            n3.button("Test alert", on_click=test_alerts, key="live_test_alert", width="stretch",
+                      help="Play the 'filled' sound and show a notification and a pop-up.")
+            if not notify.WINDOWS:
+                st.caption("Sounds and Windows notifications need Windows; the page pop-ups still work.")
             if live_ctl_box is not None:
                 st.caption("Start and Stop are on the 🔴 Live trading page.")
-
-        def size_for(price: float) -> int:
-            return int(order_qty) if order_qty is not None else int(float(dollars) // max(float(price), 0.01))
 
         live_syms, bad_syms = parse_symbols(sym_text)
         lp = {s: strategy.resolve(raw_params, s, live=True) for s in live_syms}
@@ -876,11 +959,10 @@ with live_main:
         with head:
             st.markdown(f"#### {short_list(live_syms) or '(no stocks)'} · {tf} · {strategy.name} · "
                         f"{DIRECTIONS[direction]}")
-            st.caption("Polls Alpaca for new bars, evaluates the strategy on each **closed** bar of every stock and, if "
-                       "enabled, sends orders to your **paper** account when a stock's target position changes. Each "
-                       "stock is traded on its own. Stops and targets are checked on closed bars and acted on with "
-                       "market orders. Stop-entry strategies get a real stop order for the next bar. Keep this tab "
-                       "open: the loop runs only while the page is open.")
+            st.caption(f"Checks {BROKER} for new bars, evaluates the strategy on each **closed** bar of every stock and, "
+                       "if enabled, sends orders to your **paper** account when a stock's target position changes. "
+                       "Each stock is traded on its own. Live trading runs in the app's server, so it **keeps running "
+                       "when you refresh or close this page**; it stops when you press Stop or close the app itself.")
             if live_ctl_box is not None:
                 st.caption("The stocks, order size and other live settings are on the ⚙️ All settings page.")
             for note in strategy.live_notes():
@@ -893,231 +975,139 @@ with live_main:
 
         # Changing any of these pauses the loop; the open trades may belong to something else.
         sig_of = {s: (tf, strat_name, strategy.version(lp[s])) for s in live_syms}
-        config_key = (tuple(live_syms), tf, strat_name, tuple(sig_of[s][2] for s in live_syms), ss.api_key)
+        config_key = (tuple(live_syms), tf, strat_name, tuple(sig_of[s][2] for s in live_syms),
+                      (source, *ib_conn().values()) if source == IB else (source, ss.api_key))
         # Changing any of these is picked up at the next closed bar.
         detail_of = {s: (tuple(sorted(lp[s].items())), direction, str(settings), ss.feed, regular, overnight, int(lookback))
                      for s in live_syms}
+        if source == IB:
+            conn = ib_conn()
+            make_clients = lambda: (lambda sess: (sess, sess))(ibkr.connect(**conn))       # noqa: E731
+        else:
+            key_, secret_ = ss.api_key, ss.api_secret
+            make_clients = lambda: (alp.trading_client(key_, secret_), alp.data_client(key_, secret_))  # noqa: E731
+        live_cfg = live_engine.Config(
+            key=config_key, broker=BROKER, bk=bk, clients=make_clients, strategy=strategy, strat_name=strat_name,
+            params=lp, stocks=trade_syms, sig_of=sig_of, detail_of=detail_of, settings=settings, direction=direction,
+            tf=tf, intraday=intraday, regular=regular, overnight=overnight, lookback=int(lookback),
+            refresh=float(refresh), quote_feed=ss.feed, bar_feed=ibkr.FEED if source == IB else ss.feed,
+            order_qty=order_qty, dollars=dollars, sync=bool(sync), place=bool(place), anytime=bool(anytime),
+            cushion=float(cushion), reprice=float(reprice), sound=bool(sound), desktop=bool(desktop),
+            label=f"{strat_name} on {short_list(trade_syms)} ({tf}) via {BROKER}")
 
         b1, b2, _ = st.columns([1, 1, 4])
-        running = ss.live["running"]
-        mismatch = running and ss.live["key"] != config_key
+        running = eng.state["running"]
+        mismatch = running and eng.state["key"] != config_key
         label = "▶ Start" if not running else ("⟳ Restart" if mismatch else "▶ Running…")
         if b1.button(label, type="primary", width="stretch", disabled=bool(blocked) or (running and not mismatch),
                      key="live_start_btn",
                      help="Grey while live trading is running. Press Stop first to start over."):
-            old = ss.live.get("syms", {}) if running else {}     # a restart keeps the stocks that did not change
-            ss.live.update(running=True, key=config_key, checked=None, error="", since=time.time(), syms={
-                s: old[s] if s in old and old[s].get("sig") == sig_of[s] else
-                dict(last_bar=None, last_target=None, desired=None, stop_order_id=None, detail=detail_of[s],
-                     sig=sig_of[s]) for s in trade_syms})
-            live_log(f"{'Restarted' if running else 'Started'} {strat_name} on {short_list(trade_syms, 12)} {tf} "
-                     f"({DIRECTIONS[direction]})")
+            eng.start(live_cfg)
             st.rerun()                                       # redraw the buttons and the banner at once
         if b2.button("■ Stop", width="stretch", disabled=not running, key="live_stop_btn",
                      help="Stop live trading. Open paper positions are left as they are."):
-            ss.live["running"] = False
-            live_log("Stopped")
+            eng.stop()
             st.rerun()
         if running:
             if mismatch:
-                live_paused = "the stocks, timeframe, strategy, model or Alpaca key changed"
-                st.warning("Live trading is paused: the stocks, timeframe, strategy, model or Alpaca key changed. "
+                live_paused = "the stocks, timeframe, strategy, model or broker connection changed"
+                st.warning("Live trading is paused: the stocks, timeframe, strategy, model or broker connection changed. "
                            "Press Restart to trade the new ones, or change them back.")
             elif blocked:
                 live_paused = "this strategy can't trade live with these settings (see the Live paper tab)"
                 st.warning("Live trading is paused until the problem above is fixed.")
 
-        def fetch_live(dc, s, feed, overnight):
-            """Runs in a worker thread: everything it needs is passed in, never read from the page's state."""
-            span = alp.bar_duration(tf) * int(lookback)
-            start = datetime.now(timezone.utc) - (span * 5.8 if intraday else span * 1.6) - timedelta(days=5)
-            anchor = strategy.live_start(lp[s])
-            if anchor is not None:
-                start = anchor.to_pydatetime()
-            bars = alp.drop_incomplete_last_bar(alp.fetch_recent(dc, s, tf, start, feed, regular, overnight), tf)
-            return bars if anchor is not None else bars.iloc[-int(lookback):]
+    # Tell the background engine what this page shows. It keeps the last settings when the page is closed.
+    if eng.state["running"]:
+        eng.pause(live_paused)
+        if not live_paused and live_cfg is not None:
+            eng.update(live_cfg)
 
-        def step(tc, dc, s, bars, r_live, held, session) -> str:
-            """Act on one stock's newest closed bar."""
-            lv = ss.live
-            me = lv["syms"].setdefault(s, dict(last_bar=None, last_target=None, desired=None, stop_order_id=None,
-                                               detail=detail_of[s], sig=sig_of[s]))
-            fs, target, last_bar = r_live.final_state, r_live.final_state["target"], bars.index[-1]
-            changed = me["detail"] != detail_of[s]
-            new_bar = last_bar != me["last_bar"]
-            if me["last_bar"] is None:
-                live_log(f"{s}: first evaluation on bar {last_bar:%Y-%m-%d %H:%M}: strategy is "
-                         f"{ {1: 'LONG', -1: 'SHORT', 0: 'FLAT'}[target] }")
-                me["desired"] = target if sync else None
-            elif new_bar:
-                live_log(f"{s}: new bar {last_bar:%Y-%m-%d %H:%M} close {bars.close.iloc[-1]:.2f}")
-                want = live_rules.on_new_bar(me["desired"], me["last_target"], me["last_bar"], target,
-                                             r_live.wanted, changed)
-                if changed:
-                    live_log(f"{s}: new settings are now in use")
-                if want != me["desired"]:
-                    live_log(f"{s}: SIGNAL → { {1: 'LONG', -1: 'SHORT', 0: 'FLAT'}[want] }")
-                me["desired"] = want
-            if new_bar:
-                me["detail"], changed = detail_of[s], False
-            if changed and place and me.get("stop_order_id"):
-                alp.cancel_order(tc, me["stop_order_id"])      # it was made with the old settings
-                me["stop_order_id"] = None
-                live_log(f"{s}: cancelled the waiting stop order: settings changed")
-            qty = size_for(bars.close.iloc[-1])
-            if new_bar and place:
-                # cancel last bar's unfilled stop-entry order, place a new one if the strategy wants it
-                if me.get("stop_order_id"):
-                    alp.cancel_order(tc, me["stop_order_id"])
-                    me["stop_order_id"] = None
-                so = fs["stop_order"]
-                if so and held == 0 and session != "regular" and anytime and me["last_bar"] is not None:
-                    live_log(f"{s}: stop order @ {so[1]:.2f} skipped: Alpaca takes stop orders only in regular hours")
-                elif so and held == 0 and me["last_bar"] is not None and qty >= 1:
-                    side = "buy" if so[0] > 0 else "sell"
-                    o = alp.submit_stop(tc, s, qty, side, round(float(so[1]), 2))
-                    me["stop_order_id"] = str(o.id)
-                    live_log(f"{s}: ORDER {side} stop {qty} @ {so[1]:.2f} for the next bar")
-            # While new settings wait for the bar to close, only closing is allowed.
-            note = ""
-            if place and me["desired"] is not None and not (changed and held == 0):
-                note = reconcile(tc, dc, s, me["desired"], qty, held, me.get("stop_order_id"), session,
-                                 float(bars.close.iloc[-1]), anytime, float(cushion), float(reprice))
-            me["last_bar"] = last_bar
-            if not changed:                                  # waiting settings must not count as a signal
-                me["last_target"] = target
-            return note
-
-        @st.fragment(run_every=float(refresh) if ss.live["running"] else None)
+    if live_cfg is not None:
+        @st.fragment(run_every=(min(5.0, float(live_cfg.refresh)) if live_engine.THREADED else float(live_cfg.refresh))
+                     if eng.state["running"] else None)
         def live_view():
-            lv = ss.live
-            if not lv["running"] and not st.button("Check account & latest signals",
-                                                   help="Fetch the account and evaluate the strategy once."):
-                st.caption("Stopped. Press Start to begin polling, or check the account once.")
-                if lv["log"]:
-                    st.code("\n".join(lv["log"][:40]), language=None)
-                return
-            try:
-                tc = alp.trading_client(ss.api_key, ss.api_secret)
-                session, clock_txt = alp.market_session(tc)
-                acct = alp.account_summary(tc)
-                positions = alp.all_positions(tc)
-            except Exception as e:
-                lv["error"] = f"Alpaca trading API error: {friendly_error(e)}"
-                st.error(lv["error"])
-                return
-            active = lv["running"] and lv["key"] == config_key and not blocked
-            m = st.columns(6)
-            m[0].metric("Paper equity", f"${acct['Equity']:,.0f}", help="Alpaca paper account equity.")
-            m[1].metric("Buying power", f"${acct['Buying power']:,.0f}", help="Alpaca paper buying power.")
-            m[2].metric("Stocks held", f"{sum(1 for s in trade_syms if positions.get(s))} of {len(trade_syms)}",
-                        help="How many of the stocks on the list have a paper position.")
-            m[3].metric("Loop", "running" if lv["running"] else "stopped")
-            m[4].metric("Orders", "ON" if place else "off")
-            m[5].metric("Session", session, help="Overnight 8 pm–4 am, pre-market 4–9:30 am, regular 9:30 am–4 pm, "
-                                                 "after-hours 4–8 pm ET, Sunday evening to Friday evening.")
-            st.caption(clock_txt)
-
-            dc = alp.data_client(ss.api_key, ss.api_secret)
-            with ThreadPoolExecutor(max_workers=max(1, min(8, len(trade_syms)))) as pool:
-                jobs = {s: pool.submit(fetch_live, dc, s, ss.feed, overnight) for s in trade_syms}
-            live_settings = replace(settings, eod_flat=False)
-            results, rows, problems = {}, [], []
-            for s in trade_syms:
-                held = float(positions.get(s, 0.0))
-                row = {"Stock": s, "Held (shares)": held, "Strategy wants": "", "Trading toward": "",
-                       "Last close": None, "Last closed bar": None, "Note": ""}
-                rows.append(row)
-                try:
-                    bars = jobs[s].result()
-                except Exception as e:
-                    row["Note"] = f"data request failed: {friendly_error(e)}"
-                    problems.append(f"{s}: {row['Note']}")
-                    continue
-                if len(bars) < 30:
-                    row["Note"] = "not enough closed bars yet"
-                    continue
-                s_live, r_live = run_strategy(bars, strategy, lp[s], live_settings, sig=strategy.run(bars, **lp[s]))
-                results[s] = (bars, s_live, r_live)
-                fs = r_live.final_state
-                if active:
-                    try:
-                        row["Note"] = step(tc, dc, s, bars, r_live, held, session)
-                    except Exception as e:
-                        row["Note"] = friendly_error(e)
-                        problems.append(f"{s}: {row['Note']}")
-                        live_log(f"{s}: ERROR {row['Note']}")
-                me = lv.get("syms", {}).get(s) if active else None
-                row.update({"Strategy wants": SIDE_TXT[fs["target"]], "Last close": round(float(bars.close.iloc[-1]), 2),
-                            "Last closed bar": f"{bars.index[-1]:%Y-%m-%d %H:%M}"})
-                if me:
-                    row["Trading toward"] = SIDE_TXT[me["desired"]] if me["desired"] is not None else "waiting for a signal"
-                    if me["detail"] != detail_of[s]:
-                        row["Note"] = row["Note"] or "new settings wait for the next bar"
-                if fs["stop_order"] and not row["Note"]:
-                    row["Note"] = f"stop order @ {fs['stop_order'][1]:.2f}"
-            if lv["running"]:
-                lv["error"] = " ".join(problems)[:400]
-                if active:
-                    lv["checked"] = time.time()
-
-            if active and any(lv["syms"][s]["detail"] != detail_of[s] for s in results if s in lv["syms"]):
-                st.info("New settings are waiting. Live trading uses them when the next bar closes.")
-            st.markdown(f"**{len(trade_syms)} stock{'s' if len(trade_syms) != 1 else ''}** · checked "
-                        f"{datetime.now():%H:%M:%S}")
-            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
-            if not results:
-                return
-            pick = st.selectbox("Chart", list(results), key="live_chart_sym",
-                                help="Which stock's chart, simulated trades and paper orders to show.")
-            bars, s_live, r_live = results[pick]
-            fs = r_live.final_state
-            view = bars.iloc[-250:]
-            tr = r_live.trades
-            if len(tr):
-                tr = tr[tr.exit_time >= view.index[0]]
-            fig = build_figure(view, s_live, tr, None, r_live.stops.reindex(view.index), intraday,
-                               title=f"Live · {pick} {tf} (simulated trades on this window)",
-                               open_trade=fs["open_trade"], height=560, targets=r_live.targets)
-            st.plotly_chart(fig, width="stretch", key="live_chart")
-            cl, co = st.columns(2)
-            cl.markdown("**Event log**")
-            cl.code("\n".join(lv["log"][:40]) or "(empty)", language=None)
-            co.markdown(f"**Recent paper orders for {pick}**")
-            try:
-                orders = alp.recent_orders(tc, pick)
-                if len(orders):
-                    co.dataframe(orders, width="stretch", height=300)
+            lv = eng.state
+            if lv["running"] and not live_engine.THREADED:
+                eng.poll()                                   # tests: one check per page run
+            if not lv["running"]:
+                if st.button("Check account & latest signals", help="Fetch the account and evaluate the strategy once."):
+                    eng.poll(live_cfg, act=False)
                 else:
-                    co.caption("None")
-            except Exception as e:
-                co.caption(f"Could not load orders: {friendly_error(e)}")
+                    st.caption("Stopped. Press Start to begin, or check the account once.")
+                    if lv["log"]:
+                        st.code("\n".join(list(lv["log"])[:40]), language=None)
+                    return
+            acct, positions = lv.get("account"), dict(lv.get("positions") or {})
+            if lv["running"] and lv.get("error") and not acct:
+                st.error(lv["error"])
+            if acct:
+                m = st.columns(6)
+                m[0].metric("Paper equity", f"${acct['Equity']:,.0f}", help=f"{BROKER} paper account equity.")
+                m[1].metric("Buying power", f"${acct['Buying power']:,.0f}", help=f"{BROKER} paper buying power.")
+                m[2].metric("Stocks held", f"{sum(1 for s in live_cfg.stocks if positions.get(s))} of "
+                            f"{len(live_cfg.stocks)}", help="How many of the stocks on the list have a paper position.")
+                m[3].metric("Loop", "running" if lv["running"] else "stopped")
+                m[4].metric("Orders", "ON" if (lv["place"] if lv["running"] else place) else "off")
+                m[5].metric("Session", lv.get("session") or "–",
+                            help="Overnight 8 pm–4 am, pre-market 4–9:30 am, regular 9:30 am–4 pm, after-hours 4–8 pm "
+                                 "ET, Sunday evening to Friday evening.")
+                st.caption(lv.get("clock") or "")
+            if lv["running"] and lv.get("waiting"):
+                st.info("New settings are waiting. Live trading uses them when the next bar closes.")
+            looked = lv.get("looked")
+            st.markdown(f"**{len(live_cfg.stocks)} stock{'s' if len(live_cfg.stocks) != 1 else ''}**"
+                        + (f" · checked {datetime.fromtimestamp(looked):%H:%M:%S}" if looked else " · first check under way"))
+            st.dataframe(pd.DataFrame(list(lv.get("rows") or [])), width="stretch", hide_index=True)
+            errors = list(lv["trade_errors"])
+            if errors:
+                st.markdown(f"**Trade errors** (newest first, with {BROKER}'s full reason)")
+                for x in errors[:3]:
+                    st.error(f"**{x['Time']} · {x['Stock']} · {x['Order']}**  \n{x['Reason']}")
+                if len(errors) > 3:
+                    with st.expander(f"All {len(errors)} trade errors"):
+                        st.dataframe(pd.DataFrame(errors), width="stretch", hide_index=True)
+                if st.button("Clear trade errors", key="live_clear_errors"):
+                    lv["trade_errors"].clear()
+                    st.rerun()
+            cl, co = st.columns([1, 2])
+            cl.markdown("**Event log**")
+            cl.code("\n".join(list(lv["log"])[:60]) or "(empty)", language=None)
+            co.markdown(f"**Trade history** · every order in your {BROKER} paper account, newest first"
+                        + (" (Interactive Brokers keeps completed orders for a few days)" if source == IB else ""))
+            if lv.get("history_error"):
+                co.warning(f"Could not load the trade history from {BROKER}: {lv['history_error']}")
+            if lv.get("history") is not None:
+                table = alp.orders_table(list(lv["history"]))
+                show = co.radio("Show", ["All orders", "Filled only"], horizontal=True, key="live_history_show",
+                                label_visibility="collapsed")
+                if show == "Filled only":
+                    table = table[table.Filled.fillna(0) > 0]
+                if len(table):
+                    co.dataframe(table, width="stretch", height=420, hide_index=True)
+                    co.caption(f"{len(table)} orders. At most the 500 most recent are shown.")
+                else:
+                    co.caption("No orders yet.")
 
-        live_view()
+        with live_main:
+            live_view()
 
 
-@st.fragment(run_every=2.0 if ss.live["running"] else None)
+@st.fragment(run_every=2.0)
 def live_banner():
-    """Across the top of every tab: is live trading running right now?"""
-    lv = ss.live
-    if not lv["running"]:
-        color, head, text = "#616161", "■ LIVE TRADING IS STOPPED", "Press Start in the Live paper tab to run it."
-    else:
-        what = f"{lv['key'][2]} on {short_list(lv['key'][0])} ({lv['key'][1]})"
-        orders = "Paper orders ON" if ss.get("live_place") else "Paper orders OFF (watching only)"
-        seen = lv.get("checked")
-        check = f"Last check {datetime.fromtimestamp(seen):%H:%M:%S}" if seen else "First check is under way"
-        late = time.time() - (seen or lv.get("since") or 0) > 3 * float(ss.get("live_refresh") or 60) + 30
-        if live_paused:
-            color, head, text = "#e65100", "⏸ LIVE TRADING IS PAUSED", f"{what}. Reason: {live_paused}."
-        elif lv.get("error"):
-            color, head, text = "#b71c1c", "⚠ LIVE TRADING HAS A PROBLEM", f"{what}. {lv['error']} {check}. Still trying."
-        elif late:
-            color, head, text = "#b71c1c", "⚠ LIVE TRADING IS NOT RESPONDING", f"{what}. {check}. Press Stop, then Start."
-        else:
-            color, head, text = "#2e7d32", "● LIVE TRADING IS RUNNING", f"{what} · {orders} · {check}"
+    """Pinned across the top of every tab: is live trading running right now? Also pops up each trade event."""
+    color, head, text = live_status()
     st.markdown(f'<div class="live-banner" style="background:{color}"><b>{head}</b><br>{html.escape(text)}</div>',
                 unsafe_allow_html=True)
+    events = list(eng.state["events"])
+    newest = events[-1]["id"] if events else 0
+    if "event_seen" not in ss:                                # a fresh page: don't replay old events
+        ss["event_seen"] = newest
+    for e in events:
+        if e["id"] > ss["event_seen"]:
+            st.toast(f"**{e['time']}** · {e['text']}", icon=ICONS.get(e["kind"]),
+                     duration="infinite" if e["kind"] == "error" else "long")
+    ss["event_seen"] = max(ss["event_seen"], newest)
 
 
 with live_banner_box:
@@ -1190,7 +1180,7 @@ with tab_data:
         st.dataframe(df.tail(500), width="stretch", height=420)
         st.download_button("Download bars CSV", df.to_csv(), f"{symbol}_{tf.replace(' ', '')}.csv",
                            help="All loaded bars as CSV.")
-        if source == "Alpaca":
+        if source != "Demo (synthetic)":
             if st.button("Clear download cache", help="Force the next run to download fresh bars from Alpaca."):
                 cached_bars.clear()
                 st.rerun()
