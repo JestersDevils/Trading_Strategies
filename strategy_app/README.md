@@ -135,8 +135,8 @@ range, the Brownian day trader) still trade only in regular hours.
 - **Trade at any hour** (on by default): trades as soon as a signal appears, any time from Sunday 8 pm to Friday 8 pm
   ET: overnight (8 pm–4 am), pre-market (4–9:30 am), regular (9:30 am–4 pm) and after-hours (4–8 pm). Outside regular
   hours Alpaca only takes limit orders, so the app sends a day limit order marked for extended hours, priced
-  **Limit cushion %** past the current quote (or the last price when the quote looks stale), and cancels and re-sends
-  it at a fresh price if it has not filled after **Re-price after** seconds. Nothing is sent on weekends and market
+  **Limit cushion %** past the current quote (or the last price when the quote looks stale), and cancels it if it has
+  not filled after **Re-price after** seconds (see **Failed orders** below for what happens next). Nothing is sent on weekends and market
   holidays. Stop-entry orders only work in regular hours. Turn it off and orders sent outside regular hours wait for
   the 9:30 open, as before.
 - **Trade errors** show Alpaca's whole reason (HTTP status, Alpaca's error code, message and every detail it sends, such
@@ -144,7 +144,21 @@ range, the Brownian day trader) still trade only in regular hours.
   those. After any trade error the app reads that stock's position and open orders again from Alpaca, and where they
   differ from what the app expected, **Alpaca wins**: the app's target becomes the position Alpaca holds, so a refused
   order is not sent again on every bar. While one of the app's orders is still open, it waits for it to finish first.
+- **Failed orders: only closes are retried.** An order that opens a position and is refused, rejected or (outside
+  regular hours) never fills is not sent again: the app follows the broker and waits for the next signal. An order
+  that closes a position is retried at the next check. Outside regular hours a close goes out first as a limit order;
+  after 2 limit orders fail or don't fill, it goes out as a market order so the position gets closed (market orders
+  only work in regular hours, so it waits at the broker for the 9:30 open). After 5 failed tries in all the app stops,
+  follows the broker's position and asks you to close the stock by hand.
 - **Trade history** lists every order in the paper account (the newest 500), for all stocks, with who sent it.
+- **Account and positions refresh every 60 seconds**, whether live trading is running or stopped (while stopped, as
+  long as the page is open): equity, buying power, every position in the account with its average price, current
+  price and profit, the order history, and the account's settings (shorting, margin, day-trade limits, blocks) under
+  **Account settings**.
+- **Close all positions** (under the positions table) asks you to confirm, then stops live trading, cancels every open
+  order in the account (including ones you placed by hand) and closes every position, using the same closing rules
+  as above: market orders in regular hours; outside them limit orders first, then a market order. The banner shows
+  **Closing all positions** until every one is flat. Pressing **Start** ends the job.
 - Orders are off until you turn on the toggle. By default it only acts on signals that appear *after* you press Start.
   **Sync position on start** makes it take the strategy's current position immediately.
 - A reversal takes two polls: close the old position, then open the new one once the close has filled.

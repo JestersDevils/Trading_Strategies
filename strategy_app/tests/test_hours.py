@@ -126,16 +126,15 @@ def test_live_orders_outside_regular_hours():
             st["n"] = 205
             ok(at_.run())
             assert st["sent"] == [("SPY", "buy", 7, "after-hours", 101.0)], st["sent"]
-            ok(at_.run())                                              # not filled for 10 minutes: re-price
+            ok(at_.run())                                              # not filled for 10 minutes: cancelled
             assert st["cancelled"] == ["o1"] and not st["open"]
             ok(at_.run())
-            assert len(st["sent"]) == 2
-            st["open"].clear()
-            st["held"]["SPY"] = 7.0
+            assert len(st["sent"]) == 1, "an unfilled opening order is not sent again"
+            st["held"]["SPY"] = 7.0                                    # held, then the strategy says exit
             st["session"] = "closed"
             st["n"] = 210
             put(at_, "live_symbols", "SPY")
-            assert len(st["sent"]) == 2
+            assert len(st["sent"]) == 1
 
 
 if __name__ == "__main__":

@@ -93,7 +93,7 @@ def test_refused_order_shows_the_reason_and_follows_alpaca():
             assert st["tries"] == 2
             lv = at.session_state["live"]
             spy = next(x for x in lv["trade_errors"] if x["Stock"] == "SPY")
-            assert spy["Reason"] == alp.error_text(FakeAPIError(REFUSED)) and "buy 10 SPY" in spy["Order"], spy
+            assert spy["Reason"].startswith(alp.error_text(FakeAPIError(REFUSED))) and "not retried" in spy["Reason"] and "buy 10 SPY" in spy["Order"], spy
             assert any("insufficient buying power (buying_power = 512.03" in e.value for e in at.error)
             assert lv["syms"]["SPY"]["desired"] == 0, "Alpaca holds no SPY: the app follows Alpaca"
             assert any("SPY: refreshed from Alpaca" in x and "now following Alpaca" in x for x in lv["log"])

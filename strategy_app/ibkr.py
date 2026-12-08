@@ -250,6 +250,42 @@ def account_summary(sess: Session) -> dict:
             "Status": ("paper " if is_paper(acct) else "LIVE ") + acct}
 
 
+def account_settings(sess: Session) -> dict:
+    """The account's status and margin figures, as Interactive Brokers reports them now."""
+    sess.ensure()
+    acct = sess.account
+
+    async def go():
+        return await sess.ib.accountSummaryAsync(acct)
+    vals = {v.tag: v.value for v in sess.run(go) if v.account == acct and v.currency in ("USD", "BASE", "")}
+    want = {"AccountType": "Account type", "NetLiquidation": "Equity", "TotalCashValue": "Cash",
+            "BuyingPower": "Buying power", "AvailableFunds": "Available funds", "ExcessLiquidity": "Excess liquidity",
+            "InitMarginReq": "Initial margin", "MaintMarginReq": "Maintenance margin", "Cushion": "Cushion",
+            "Leverage-S": "Leverage", "DayTradesRemaining": "Day trades left"}
+    out = {"Account": acct, "Paper": is_paper(acct)}
+    out.update({label: vals[tag] for tag, label in want.items() if tag in vals})
+    return out
+
+
+def position_details(sess: Session) -> list[dict]:
+    """Every stock position in the account with its price and profit."""
+    sess.ensure()
+    acct = sess.account
+
+    async def go():
+        return sess.ib.portfolio(acct)
+    rows = []
+    for p in sess.run(go):
+        if p.contract.secType != "STK" or not float(p.position):
+            continue
+        cost = float(p.averageCost) * float(p.position)
+        rows.append({"Stock": p.contract.symbol, "Shares": float(p.position), "Avg price": float(p.averageCost),
+                     "Price": float(p.marketPrice), "Market value": float(p.marketValue),
+                     "Unrealized P&L": float(p.unrealizedPNL),
+                     "P&L %": round(float(p.unrealizedPNL) / abs(cost) * 100, 2) if cost else None, "Today P&L": None})
+    return rows
+
+
 def all_positions(sess: Session) -> dict[str, float]:
     """Shares held in each stock (negative = short)."""
     sess.ensure()
@@ -444,6 +480,15 @@ def cancel_order(sess: Session, order_id: str) -> None:
                 sess.run(lambda: _cancel(sess, t))
     except Exception:
         pass
+
+
+def cancel_all_orders(sess: Session) -> None:
+    """Cancel every open order in the account (IB's global cancel)."""
+    sess.ensure()
+
+    async def go():
+        sess.ib.reqGlobalCancel()
+    sess.run(go)
 
 
 async def _cancel(sess, trade):

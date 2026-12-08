@@ -28,6 +28,14 @@ THREADED = True                    # tests switch this off and call poll() thems
 SIDE_TXT = {1: "🟢 LONG", -1: "🔴 SHORT", 0: "⚪ FLAT"}
 WORD = {1: "LONG", -1: "SHORT", 0: "FLAT", None: "no position yet"}
 
+# Failed orders: only closing orders are retried. Outside regular hours a close is first tried with limit orders; after
+# LIMIT_TRIES failed or unfilled limits it goes out as a market order. After MAX_CLOSE_TRIES failures in all the app
+# gives up, follows the broker and asks you to close the stock by hand.
+LIMIT_TRIES = 2
+MAX_CLOSE_TRIES = 5
+FLATTEN_EVERY = 5.0                # seconds between checks while closing every position
+ACCOUNT_EVERY = 60.0               # seconds between refreshes of the account, its settings, positions and orders
+
 
 @dataclass
 class Config:
@@ -71,7 +79,9 @@ def new_state() -> dict:
     return {"running": False, "key": None, "log": [], "syms": {}, "trade_errors": [], "seen_rejects": set(),
             "error": "", "checked": None, "since": None, "paused": "", "events": [], "next_event": 1,
             "rows": [], "account": None, "session": "", "clock": "", "history": None, "history_error": "",
-            "watch": {}, "label": "", "place": False, "refresh": 30.0, "waiting": False}
+            "watch": {}, "label": "", "place": False, "refresh": 30.0, "waiting": False,
+            "positions": {}, "account_settings": {}, "position_details": [], "account_at": None, "account_tried": None,
+            "account_error": "", "flatten": []}
 
 
 class Engine:
@@ -92,12 +102,16 @@ class Engine:
             st["syms"] = {s: old[s] if s in old and old[s].get("sig") == cfg.sig_of[s] else
                           dict(last_bar=None, last_target=None, desired=None, stop_order_id=None,
                                detail=cfg.detail_of[s], sig=cfg.sig_of[s]) for s in cfg.stocks}
+            if st["flatten"]:
+                self.log(f"Close all ended by Start; not yet closed: {', '.join(st['flatten'])}")
+                st["flatten"] = []
             st.update(running=True, key=cfg.key, checked=None, error="", paused="", since=time.time())
             self.cfg = cfg
             self._publish(cfg)
             self.log(f"{'Restarted' if restart else 'Started'} {cfg.strat_name} on {short_list(cfg.stocks, 12)} {cfg.tf} "
                      f"via {cfg.broker}")
         self._ensure_thread()
+        self.wake.set()                                  # a restart checks at once instead of at the next due time
 
     def stop(self):
         with self.lock:
@@ -131,17 +145,67 @@ class Engine:
         self.thread.start()
 
     def _loop(self):
-        while self.state["running"]:
-            started = time.time()
+        """Check the strategy every `refresh` seconds, and the account every ACCOUNT_EVERY seconds in between."""
+        next_poll = 0.0
+        while self.state["running"] or self.state["flatten"]:
             try:
-                self.poll()
+                if self.state["flatten"]:
+                    self.flatten_step()
+                elif self.state["running"] and time.time() >= next_poll:
+                    next_poll = time.time() + float(self.cfg.refresh if self.cfg else 30)
+                    self.poll()
+                elif self.account_due():
+                    self.refresh_account()
             except Exception as e:                       # never let one bad check end the loop
                 with self.lock:
                     self.state["error"] = f"Unexpected error: {alp.error_text(e)}"
                     self.log(self.state["error"])
             self.wake.clear()
-            wait = max(1.0, float(self.cfg.refresh if self.cfg else 30) - (time.time() - started))
-            self.wake.wait(wait)
+            due = min(next_poll, (self.state.get("account_tried") or 0) + ACCOUNT_EVERY)
+            if self.state["flatten"]:
+                due = min(due, time.time() + FLATTEN_EVERY)
+            if self.wake.wait(max(1.0, due - time.time())):
+                next_poll = 0.0                          # woken by Start or new settings: check now
+
+    # ------------------------------------------------------------------ the account
+    def account_due(self) -> bool:
+        return time.time() - (self.state.get("account_tried") or 0) >= ACCOUNT_EVERY
+
+    def read_account(self, cfg, tc):
+        """Account figures, settings and positions, straight from the broker (it is the golden source)."""
+        st, bk = self.state, cfg.bk
+        st["account_tried"] = time.time()
+        acct = bk.account_summary(tc)
+        positions = bk.all_positions(tc)
+        st.update(account=acct, positions=positions, account_at=time.time())
+        extra = []
+        for key, fn in (("account_settings", "account_settings"), ("position_details", "position_details")):
+            try:
+                st[key] = getattr(bk, fn)(tc)
+            except Exception as e:
+                extra.append(f"{fn.replace('_', ' ')}: {alp.error_text(e)}")
+        st["account_error"] = "; ".join(extra)
+        return acct, positions
+
+    def refresh_account(self, cfg: Config | None = None):
+        """Refresh the account, its settings, every position and the order history (no trading)."""
+        with self.lock:
+            cfg = cfg or self.cfg
+            if cfg is None:
+                return
+            st = self.state
+            try:
+                tc, _ = cfg.clients()
+                session, clock = cfg.bk.market_session(tc)
+                st.update(session=session, clock=clock)
+                self.read_account(cfg, tc)
+                st["history"] = cfg.bk.order_list(tc)
+                st["history_error"] = ""
+                if st["running"] and st["key"] == cfg.key and cfg.place:
+                    self.check_orders(cfg, tc, st["history"])     # fills and rejections are announced promptly
+            except Exception as e:
+                st["account_tried"] = time.time()
+                st["account_error"] = f"{cfg.broker} error: {alp.error_text(e)}"
 
     # ------------------------------------------------------------------ helpers
     def log(self, msg: str):
@@ -159,19 +223,24 @@ class Engine:
         notify.notify(kind, f"Strategy Lab · {title}", text, sound=bool(cfg and cfg.sound),
                       desktop=bool(cfg and cfg.desktop))
 
-    def send(self, cfg, what: str, submit):
-        """Send one order. Raises alp.OrderFailed with the broker's full reason if it is refused or rejected at once."""
+    def send(self, cfg, what: str, submit, close: bool = False):
+        """Send one order. Raises alp.OrderFailed with the broker's full reason if it is refused or rejected at once;
+        its `.closing` says whether the order was closing a position (only those are retried)."""
         self.event("attempted", what)
         try:
             o = submit()
         except Exception as e:
-            raise alp.OrderFailed(what, alp.error_text(e)) from e
+            err = alp.OrderFailed(what, alp.error_text(e))
+            err.closing = close
+            raise err from e
         status = str(getattr(o.status, "value", o.status))
         if status == "rejected":
-            raise alp.OrderFailed(what, f"{cfg.broker} rejected the order as soon as it arrived (status 'rejected'). "
+            err = alp.OrderFailed(what, f"{cfg.broker} rejected the order as soon as it arrived (status 'rejected'). "
                                         + (getattr(o, "reason", "") or f"{cfg.broker}'s order record gives no reason.")
                                         + f" Order id {getattr(o, 'id', '?')}.")
-        self.state["watch"][str(o.id)] = {"what": what, "status": status}
+            err.closing = close
+            raise err
+        self.state["watch"][str(o.id)] = {"what": what, "status": status, "close": close}
         if status == "filled":
             self._filled(str(o.id), o)
         return o
@@ -184,19 +253,41 @@ class Engine:
                    + (f" @ {float(px):.2f}" if px else ""))
         self.log(f"{getattr(o, 'symbol', '')}: FILLED {w['what']}" + (f" @ {float(px):.2f}" if px else ""))
 
-    def trade_error(self, cfg, tc, sym: str, what: str, reason: str):
-        """Record a trade error with its whole reason, then make the app match the broker for that stock."""
+    def close_failed(self, sym: str) -> tuple[bool, str]:
+        """Count one failed or unfilled closing order. Returns (retry?, what happens next)."""
+        me = self.state["syms"].get(sym)
+        if me is None:
+            return False, ""
+        n = me["close_tries"] = me.get("close_tries", 0) + 1
+        if n >= MAX_CLOSE_TRIES:
+            me["close_tries"], me["gave_up"] = 0, True
+            return False, (f"Gave up after {n} tries to close {sym}: the app now follows the broker's position. "
+                           f"Close {sym} by hand.")
+        nxt = "as a market order" if n >= LIMIT_TRIES else "again"
+        return True, f"Closing orders are retried: try {n + 1} of {MAX_CLOSE_TRIES} goes out {nxt} at the next check."
+
+    def trade_error(self, cfg, tc, sym: str, what: str, reason: str, closing: bool | None = None):
+        """Record a trade error with its whole reason, then make the app match the broker for that stock.
+        closing: True for a failed order that was closing a position (retried, so the app keeps aiming to close),
+        False for any other failed order (not retried), None for an error that was not an order."""
+        retry = False
+        if closing:
+            retry, plan = self.close_failed(sym)
+        else:
+            plan = "Opening orders are not retried: the app follows the broker." if closing is False else ""
+        reason = f"{reason} {plan}".strip()
         self.state["trade_errors"].insert(0, {"Time": f"{datetime.now():%Y-%m-%d %H:%M:%S}", "Stock": sym,
                                               "Order": what, "Reason": reason})
         del self.state["trade_errors"][100:]
         self.log(f"{sym}: TRADE ERROR · {what} · {reason}")
         self.event("error", f"{what}: {reason}")
-        return self.resync(cfg, tc, sym)
+        return self.resync(cfg, tc, sym, keep=retry)
 
-    def resync(self, cfg, tc, sym: str):
+    def resync(self, cfg, tc, sym: str, keep: bool = False):
         """Read the stock's position and open orders again from the broker. Where the app's own idea differs, the
         broker wins: the app's target becomes the position the broker holds, so a refused order is not sent again and
-        again. While one of the app's orders is still open, the target is left alone until that order is done."""
+        again. While one of the app's orders is still open, the target is left alone until that order is done.
+        keep=True (a failed close that will be retried) leaves the target alone so the close is tried again."""
         bk, me = cfg.bk, self.state["syms"].get(sym)
         try:
             held = float(bk.all_positions(tc).get(sym, 0.0))
@@ -214,6 +305,8 @@ class Engine:
             ours = [o for o in still_open if alp.is_ours(o) and str(o.id) != str(me.get("stop_order_id"))]
             if ours:
                 notes.append(f"{len(ours)} of the app's orders are still open, so the target is left as it is for now")
+            elif keep and actual:
+                notes.append(f"{cfg.broker} still shows {WORD[actual]}: the app keeps trying to close it")
             elif me.get("desired") is not None and me["desired"] != actual or (me.get("desired") is None and actual):
                 notes.append(f"the app was aiming for {WORD[me.get('desired')]}, {cfg.broker} shows {WORD[actual]}: "
                              f"now following {cfg.broker}")
@@ -238,16 +331,16 @@ class Engine:
                     or pd.Timestamp(when) < since:
                 continue
             st["seen_rejects"].add(oid)
-            st["watch"].pop(oid, None)
+            w = st["watch"].pop(oid, None) or {}
             side = getattr(o.side, "value", o.side)
-            what = f"{side} {float(o.qty or 0):g} {o.symbol} ({getattr(o.order_type, 'value', o.order_type)})"
+            what = w.get("what") or f"{side} {float(o.qty or 0):g} {o.symbol} ({getattr(o.order_type, 'value', o.order_type)})"
             said = getattr(o, "reason", "")                        # Interactive Brokers says why; Alpaca does not
             self.trade_error(cfg, tc, o.symbol, what, f"{cfg.broker} accepted the order, then rejected it"
                              + (f" at {pd.Timestamp(o.failed_at).tz_convert(alp.NY):%H:%M:%S} ET" if o.failed_at else "")
                              + (f": {said}." if said else
                                 f". {cfg.broker}'s order record gives no reason. Common causes: not enough buying "
                                 "power, the stock cannot be shorted, or it is not tradable in this session.")
-                             + " Order id " + oid + ".")
+                             + " Order id " + oid + ".", closing=bool(w.get("close")))
 
     def reconcile(self, cfg, tc, dc, sym: str, want: int, qty: int, held: float, stop_id, session: str,
                   last: float) -> str:
@@ -258,18 +351,34 @@ class Engine:
         extended hours, priced a cushion past the quote, and re-prices any that have not filled in time.
         Returns a short note for the screen, or ''."""
         bk = cfg.bk
+        me = self.state["syms"].setdefault(sym, {})
+        if int(np.sign(held)) == want or held == 0:
+            me["close_tries"] = 0                   # nothing left to close: the next close starts counting afresh
         if int(np.sign(held)) == want:
             return ""
         waiting = bk.open_orders(tc, sym, exclude=stop_id)
         if waiting:
-            stale = [o for o in waiting if alp.is_ours(o)
+            done = me.setdefault("cancelled", [])  # orders the app already cancelled (the broker may still list them)
+            stale = [o for o in waiting if alp.is_ours(o) and str(o.id) not in done
                      and "limit" in str(getattr(o, "order_type", "") or getattr(o, "type", ""))
                      and alp.order_age(o) > cfg.reprice]
             for o in stale:
                 bk.cancel_order(tc, str(o.id))
+                done.append(str(o.id))
+                del done[:-50]
                 self.state["watch"].pop(str(o.id), None)
-                self.log(f"{sym}: limit order @ {o.limit_price} not filled after {cfg.reprice:g} s, cancelled; "
-                         "a new one at a fresh price goes out at the next check")
+                side = str(getattr(o.side, "value", o.side)).lower()
+                if (held > 0 and side == "sell") or (held < 0 and side == "buy"):          # it was closing
+                    retry, plan = self.close_failed(sym)
+                    if not retry:
+                        me["desired"] = int(np.sign(held))
+                        self.event("error", f"{sym}: closing limit @ {o.limit_price} never filled. {plan}")
+                    self.log(f"{sym}: closing limit order @ {o.limit_price} not filled after {cfg.reprice:g} s, "
+                             f"cancelled. {plan}")
+                else:                                                                       # it was opening
+                    me["desired"], me["adopt"] = None, True
+                    self.log(f"{sym}: opening limit order @ {o.limit_price} not filled after {cfg.reprice:g} s, "
+                             "cancelled. Opening orders are not retried: waiting for the next signal")
             if not stale:
                 self.log(f"{sym}: waiting for open orders to fill before sending more")
             return "waiting for an order to fill"
@@ -283,17 +392,28 @@ class Engine:
             self.log(f"{sym}: the order size is less than one share at this price, so nothing was sent")
             return "order size under one share"
         what = "to close" if close else f"to open {'long' if want > 0 else 'short'}"
-        if after_hours:
+        tries = me.get("close_tries", 0) if close else 0
+        if tries:
+            what += f" (try {tries + 1} of {MAX_CLOSE_TRIES})"
+        px = 0.0
+        if after_hours and tries < LIMIT_TRIES:
             bid, ask = bk.latest_quote(dc, sym, cfg.quote_feed, session)
             px = alp.limit_for(side, bid, ask, last, cfg.cushion)
+            if not px > 0:
+                self.log(f"{sym}: no quote or last price to set a limit price, so a market order is sent instead")
+        if px > 0:
             o = self.send(cfg, f"{side} {n:g} {sym} {what}, {session} limit @ {px:g}",
-                          lambda: bk.submit_any_hours(tc, sym, n, side, session, px))
+                          lambda: bk.submit_any_hours(tc, sym, n, side, session, px), close=close)
             self.log(f"{sym}: ORDER {side} {n:g} {what}, {session} limit @ {px:g} → "
                      f"{getattr(o.status, 'value', o.status)}")
         else:
-            o = self.send(cfg, f"{side} {n:g} {sym} {what} (market)", lambda: bk.submit_market(tc, sym, n, side))
+            fallback = after_hours and close and tries >= LIMIT_TRIES   # the limit kept failing: make sure it closes
+            o = self.send(cfg, f"{side} {n:g} {sym} {what} (market"
+                          + (f", after {tries} failed limit orders)" if fallback else ")"),
+                          lambda: bk.submit_market(tc, sym, n, side), close=close)
             self.log(f"{sym}: ORDER {side} {n:g} {what} → {getattr(o.status, 'value', o.status)}"
-                     + ("" if session == "regular" else " (waits for the 9:30 open)"))
+                     + ("" if session == "regular" else
+                        " (market orders only work in regular hours: it waits for the 9:30 open)"))
         return ""
 
     def step(self, cfg, tc, dc, s, bars, r_live, held, session) -> str:
@@ -316,6 +436,9 @@ class Engine:
             me["desired"] = want
         if new_bar:
             me["detail"], changed = cfg.detail_of[s], False
+        if me.pop("adopt", False) and me["desired"] is None:
+            me["desired"] = int(np.sign(held))        # an unfilled opening order was dropped: take what the broker holds
+            self.log(f"{s}: following {cfg.broker}: {WORD[me['desired']]}")
         first = me["last_bar"] is None
         note = ""
         bk = cfg.bk
@@ -360,6 +483,73 @@ class Engine:
                                                                 cfg.overnight), cfg.tf)
         return bars if anchor is not None else bars.iloc[-int(cfg.lookback):]
 
+    # ------------------------------------------------------------------ close every position
+    def close_all(self, cfg: Config):
+        """The page's 'Close all positions' button: stop live trading so nothing reopens, cancel every open order,
+        then close every position in the account. Closing orders follow the usual rules: market in regular hours;
+        outside them limit orders first and a market order after LIMIT_TRIES, retried up to MAX_CLOSE_TRIES."""
+        with self.lock:
+            st = self.state
+            if st["running"]:
+                st["running"] = False
+                self.log("Stopped live trading: closing all positions")
+            self.cfg = cfg
+            tc, _ = cfg.clients()
+            cfg.bk.cancel_all_orders(tc)
+            positions = {s: q for s, q in cfg.bk.all_positions(tc).items() if q}
+            for s in positions:
+                me = st["syms"].setdefault(s, {})
+                me.update(close_tries=0, gave_up=False, desired=0, stop_order_id=None)
+            st["flatten"] = sorted(positions)
+            st["watch"].clear()
+            self.log(f"CLOSE ALL: cancelled every open order; closing {len(positions)} position(s): "
+                     + (short_list(sorted(positions), 30) or "none"))
+            self.event("attempted", f"Close all positions: {len(positions)} to close" if positions
+                       else "Close all positions: there were none")
+        if positions:
+            time.sleep(0.5)                               # let the broker finish the cancels before closing
+            self.flatten_step()
+            self._ensure_thread()
+            self.wake.set()
+
+    def flatten_step(self):
+        """One round of closing every position on the close-all list."""
+        with self.lock:
+            st, cfg = self.state, self.cfg
+            if not st["flatten"] or cfg is None:
+                return
+            bk = cfg.bk
+            try:
+                tc, dc = cfg.clients()
+                session, clock = bk.market_session(tc)
+                st.update(session=session, clock=clock)
+                _, positions = self.read_account(cfg, tc)
+                prices = {r["Stock"]: r.get("Price") for r in st.get("position_details") or []}
+            except Exception as e:
+                st["error"] = f"{cfg.broker} error while closing all positions: {alp.error_text(e)}"
+                return
+            for s in list(st["flatten"]):
+                me = st["syms"].setdefault(s, {})
+                held = float(positions.get(s, 0.0))
+                if held == 0:
+                    st["flatten"].remove(s)
+                    self.log(f"{s}: closed")
+                    continue
+                try:
+                    self.reconcile(cfg, tc, dc, s, 0, 0, held, None, session, float(prices.get(s) or 0.0))
+                except Exception as e:
+                    what, reason = (e.what, e.reason) if isinstance(e, alp.OrderFailed) else                         ("closing the position", alp.error_text(e))
+                    self.trade_error(cfg, tc, s, what, reason, closing=True)
+                if me.pop("gave_up", False):
+                    st["flatten"].remove(s)
+            try:
+                st["history"] = bk.order_list(tc)
+                self.check_orders(cfg, tc, st["history"])
+            except Exception as e:
+                st["history_error"] = alp.error_text(e)
+            if not st["flatten"]:
+                self.log("CLOSE ALL: finished")
+
     # ------------------------------------------------------------------ one check
     def poll(self, cfg: Config | None = None, act: bool = True):
         """One check of every stock. act=False only looks (the page's 'Check account' button while stopped)."""
@@ -373,12 +563,11 @@ class Engine:
             try:
                 tc, dc = cfg.clients()
                 session, clock = bk.market_session(tc)
-                acct = bk.account_summary(tc)
-                positions = bk.all_positions(tc)
+                st.update(session=session, clock=clock)
+                acct, positions = self.read_account(cfg, tc)
             except Exception as e:
                 st["error"] = f"{cfg.broker} error: {alp.error_text(e)}"
                 return
-            st.update(account=acct, session=session, clock=clock, positions=positions)
             with ThreadPoolExecutor(max_workers=max(1, min(8, len(cfg.stocks)))) as pool:
                 jobs = {s: pool.submit(self.fetch, cfg, dc, s) for s in cfg.stocks}
             live_settings = replace(cfg.settings, eod_flat=False)
@@ -406,7 +595,8 @@ class Engine:
                     except Exception as e:
                         what, reason = (e.what, e.reason) if isinstance(e, alp.OrderFailed) else \
                             ("checking orders and positions", alp.error_text(e))
-                        fresh = self.trade_error(cfg, tc, s, what, reason)
+                        closing = getattr(e, "closing", False) if isinstance(e, alp.OrderFailed) else None
+                        fresh = self.trade_error(cfg, tc, s, what, reason, closing=closing)
                         row["Note"] = f"trade error: {reason}"
                         problems.append(f"{s}: trade error ({what}): {reason}")
                         if fresh is not None:

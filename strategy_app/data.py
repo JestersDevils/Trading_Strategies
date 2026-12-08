@@ -156,6 +156,36 @@ def account_summary(tc: TradingClient) -> dict:
             "Buying power": float(acct.buying_power), "Status": str(acct.status.value if hasattr(acct.status, "value") else acct.status)}
 
 
+def account_settings(tc: TradingClient) -> dict:
+    """The account's status and trading settings, as Alpaca reports them now."""
+    a = tc.get_account()
+    v = lambda x: getattr(x, "value", x)                                       # noqa: E731
+    out = {"Account": a.account_number, "Status": v(a.status), "Equity": float(a.equity),
+           "Last close equity": float(a.last_equity or 0), "Cash": float(a.cash),
+           "Buying power": float(a.buying_power), "Day-trading buying power": float(a.daytrading_buying_power or 0),
+           "Margin multiplier": a.multiplier, "Shorting enabled": a.shorting_enabled,
+           "Pattern day trader": a.pattern_day_trader, "Day trades (last 5 days)": a.daytrade_count,
+           "Trading blocked": a.trading_blocked, "Account blocked": a.account_blocked,
+           "Trading suspended by you": a.trade_suspended_by_user, "Options level": a.options_trading_level}
+    try:
+        c = tc.get_account_configurations()
+        out.update({"Setting · no shorting": c.no_shorting, "Setting · max margin": c.max_margin_multiplier,
+                    "Setting · PDT check": v(c.pdt_check), "Setting · day-trade buying power check": v(c.dtbp_check),
+                    "Setting · fractional trading": c.fractional_trading, "Setting · suspend trading": c.suspend_trade})
+    except Exception:
+        pass
+    return out
+
+
+def position_details(tc: TradingClient) -> list[dict]:
+    """Every position in the account with its price and profit."""
+    f = lambda x: float(x) if x not in (None, "") else None                    # noqa: E731
+    return [{"Stock": p.symbol, "Shares": f(p.qty), "Avg price": f(p.avg_entry_price), "Price": f(p.current_price),
+             "Market value": f(p.market_value), "Unrealized P&L": f(p.unrealized_pl),
+             "P&L %": round(f(p.unrealized_plpc) * 100, 2) if p.unrealized_plpc is not None else None,
+             "Today P&L": f(p.unrealized_intraday_pl)} for p in tc.get_all_positions()]
+
+
 def position_qty(tc: TradingClient, symbol: str) -> float:
     for p in tc.get_all_positions():
         if p.symbol == symbol.upper():
@@ -277,6 +307,11 @@ def cancel_order(tc: TradingClient, order_id: str) -> None:
         tc.cancel_order_by_id(order_id)
     except Exception:
         pass                                   # already filled or cancelled
+
+
+def cancel_all_orders(tc: TradingClient) -> None:
+    """Cancel every open order in the account."""
+    tc.cancel_orders()
 
 
 def open_orders(tc: TradingClient, symbol: str, exclude: str | None = None) -> list:

@@ -57,6 +57,9 @@ st.markdown("""<style>
 def live_status() -> tuple[str, str, str]:
     """(colour, headline, details) of live trading right now, read from the background engine."""
     lv = eng.state
+    if not lv["running"] and lv.get("flatten"):
+        return "#e65100", "⏳ CLOSING ALL POSITIONS", (f"Live trading is stopped. Still closing: "
+                                                      f"{', '.join(lv['flatten'][:12])}.")
     if not lv["running"]:
         return "#616161", "■ LIVE TRADING IS STOPPED", "Press Start in the Live paper tab to run it."
     what = lv["label"]
@@ -916,8 +919,9 @@ with live_main:
                                            "price outside regular hours, so the order fills at once. Higher fills more "
                                            "surely but may cost more.")
             reprice = a3.number_input("Re-price after (s)", 10, 3600, step=10, key="live_reprice", disabled=not anytime,
-                                      help="A limit order that has not filled after this long is cancelled and sent "
-                                           "again at a fresh price.")
+                                      help="A limit order that has not filled after this long is cancelled. A closing "
+                                           "order is sent again at a fresh price, and after 2 tries as a market order; "
+                                           "an opening order is dropped until the next signal.")
             if anytime:
                 st.caption("Outside regular hours prices move more and fewer shares trade, so orders may fill at "
                            "worse prices or only in part. Stop-entry orders only work in regular hours.")
@@ -1025,19 +1029,20 @@ with live_main:
 
     if live_cfg is not None:
         @st.fragment(run_every=(min(5.0, float(live_cfg.refresh)) if live_engine.THREADED else float(live_cfg.refresh))
-                     if eng.state["running"] else None)
+                     if eng.state["running"] else live_engine.ACCOUNT_EVERY)
         def live_view():
             lv = eng.state
             if lv["running"] and not live_engine.THREADED:
                 eng.poll()                                   # tests: one check per page run
+            if lv.get("flatten") and not live_engine.THREADED:
+                eng.flatten_step()
             if not lv["running"]:
+                if eng.account_due():                        # stopped: the account still refreshes every 60 s
+                    eng.refresh_account(live_cfg)
                 if st.button("Check account & latest signals", help="Fetch the account and evaluate the strategy once."):
                     eng.poll(live_cfg, act=False)
-                else:
-                    st.caption("Stopped. Press Start to begin, or check the account once.")
-                    if lv["log"]:
-                        st.code("\n".join(list(lv["log"])[:40]), language=None)
-                    return
+                elif not lv.get("rows"):
+                    st.caption("Stopped. Press Start to begin, or check the latest signals once.")
             acct, positions = lv.get("account"), dict(lv.get("positions") or {})
             if lv["running"] and lv.get("error") and not acct:
                 st.error(lv["error"])
@@ -1052,7 +1057,54 @@ with live_main:
                 m[5].metric("Session", lv.get("session") or "–",
                             help="Overnight 8 pm–4 am, pre-market 4–9:30 am, regular 9:30 am–4 pm, after-hours 4–8 pm "
                                  "ET, Sunday evening to Friday evening.")
-                st.caption(lv.get("clock") or "")
+                at = lv.get("account_at")
+                st.caption((lv.get("clock") or "") + (f" · account refreshed {datetime.fromtimestamp(at):%H:%M:%S} "
+                                                      f"(every {live_engine.ACCOUNT_EVERY:g} s)" if at else ""))
+            if lv.get("account_error"):
+                st.warning(f"Could not refresh everything from {BROKER}: {lv['account_error']}")
+            details = list(lv.get("position_details") or [])
+            pc, sc = st.columns([3, 2])
+            pc.markdown(f"**Positions** · all {len(details)} in the {BROKER} paper account")
+            if lv.get("flatten"):
+                pc.warning(f"Closing all positions: still open {', '.join(lv['flatten'])}. Limit orders first outside "
+                           "regular hours, then market orders. See the event log.")
+            elif details or ss.get("confirm_close_all"):
+                if not ss.get("confirm_close_all"):
+                    if pc.button("Close all positions", key="close_all_btn", type="secondary",
+                                 help="Stops live trading, cancels every open order and closes every position."):
+                        ss["confirm_close_all"] = True
+                        st.rerun()
+                else:
+                    pc.error(f"Close all {len(details)} positions in the {BROKER} paper account? This stops live "
+                             "trading and cancels every open order, including orders you placed by hand.")
+                    y, n = pc.columns(2)
+                    if y.button(f"Yes, close all {len(details)}", key="close_all_yes", type="primary"):
+                        ss["confirm_close_all"] = False
+                        try:
+                            eng.close_all(live_cfg)
+                        except Exception as e:
+                            st.error(f"Could not close all positions: {alp.error_text(e)}")
+                        st.rerun()
+                    if n.button("Cancel", key="close_all_no"):
+                        ss["confirm_close_all"] = False
+                        st.rerun()
+            if details:
+                pc.dataframe(pd.DataFrame(details), width="stretch", hide_index=True,
+                             column_config={c: st.column_config.NumberColumn(format="%.2f")
+                                            for c in ("Avg price", "Price", "Market value", "Unrealized P&L", "Today P&L")})
+            else:
+                pc.caption("No open positions.")
+            with sc.expander("Account settings", expanded=False):
+                cfgs = dict(lv.get("account_settings") or {})
+                if cfgs:
+                    st.dataframe(pd.DataFrame({"Setting": list(cfgs), "Value": [str(v) for v in cfgs.values()]}),
+                                 width="stretch", hide_index=True)
+                else:
+                    st.caption("Not loaded yet.")
+            if not lv["running"] and not lv.get("rows"):
+                if lv["log"]:
+                    st.code("\n".join(list(lv["log"])[:40]), language=None)
+                return
             if lv["running"] and lv.get("waiting"):
                 st.info("New settings are waiting. Live trading uses them when the next bar closes.")
             looked = lv.get("looked")

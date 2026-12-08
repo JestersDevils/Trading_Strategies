@@ -165,6 +165,217 @@ def test_alert_bursts_are_merged():
     assert sound and not desktop
 
 
+# ---------------------------------------------------------------- failed orders: only closes are retried
+class Flat:
+    """A strategy that never wants a position, so whatever is held gets closed."""
+    def __init__(self, want=0):
+        self.want = want
+
+    def run(self, df, **kw):
+        e = pd.Series(self.want > 0, index=df.index)
+        return Signals(entry=e, exit=e & False)
+
+    def warmup(self, p):
+        return 5
+
+    def live_start(self, p):
+        return None
+
+
+def broker(st):
+    """A pretend broker that refuses the order kinds in st['refuse'] ('limit', 'market') and records every order."""
+    def order(kind):
+        def submit(tc, sym, qty, side, *a):
+            st["sent"].append((kind, side, qty))
+            if kind in st["refuse"]:
+                raise RuntimeError(json.dumps({"code": 40310000, "message": f"{kind} order refused"}))
+            oid = f"o{len(st['sent'])}"
+            o = NS(id=oid, symbol=sym, status="accepted", client_order_id=alp.ORDER_TAG + oid, side=side, qty=qty,
+                   order_type=kind, limit_price=a[-1] if a else None,
+                   submitted_at=pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=10))
+            st["open"].append(o)                                   # accepted, and it never fills
+            return o
+        return submit
+    pa = pretend_alpaca({"n": 250, "held": {}, "orders": [], "history": []})
+    pa.update(all_positions=lambda tc: dict(st["held"]), market_session=lambda tc: (st["session"], ""),
+              submit_market=order("market"), submit_any_hours=order("limit"),
+              latest_quote=lambda *a, **k: (99.9, 100.1), order_list=lambda *a, **k: [],
+              open_orders=lambda tc, sym, exclude=None: [o for o in st["open"] if str(o.id) != str(exclude)],
+              cancel_order=lambda tc, oid: st["open"].__setitem__(slice(None),
+                                                                [o for o in st["open"] if o.id != oid]))
+    return pa
+
+
+def engine_for(strat, session="regular"):
+    live_engine.reset()
+    cfg = live_engine.Config(
+        key=("k",), broker="Alpaca", bk=alp, clients=lambda: (None, None), strategy=strat, strat_name="Test",
+        params={"SPY": {}}, stocks=["SPY"], sig_of={"SPY": "v"}, detail_of={"SPY": "d"},
+        settings=Settings(start_equity=1e5), direction="long", tf="1 Day", intraday=False, regular=True,
+        overnight=False, lookback=300, refresh=60, quote_feed="iex", bar_feed="iex", order_qty=4, dollars=None,
+        sync=True, place=True, anytime=True, cushion=0.5, reprice=60)
+    eng = live_engine.get()
+    eng.start(cfg)
+    return eng
+
+
+def run_checks(st, strat, n):
+    alerts = []
+    with mock.patch.multiple(alp, **broker(st)), mock.patch.object(live_engine, "THREADED", False), \
+            mock.patch.object(notify, "notify", lambda kind, title, text, **k: alerts.append((kind, text))):
+        eng = engine_for(strat)
+        try:
+            for _ in range(n):
+                eng.poll()
+        finally:
+            eng.stop()
+            live_engine.reset()
+    return eng, alerts
+
+
+def test_a_refused_close_after_hours_is_retried_then_sent_at_market():
+    st = {"held": {"SPY": 10.0}, "sent": [], "open": [], "refuse": {"limit"}, "session": "after-hours"}
+    eng, alerts = run_checks(st, Flat(), 4)
+    assert st["sent"] == [("limit", "sell", 10.0), ("limit", "sell", 10.0), ("market", "sell", 10.0)], st["sent"]
+    errs = eng.state["trade_errors"]
+    assert len(errs) == 2 and "goes out as a market order" in errs[0]["Reason"], errs
+    assert "try 2 of 5" in errs[1]["Reason"] and "limit order refused" in errs[1]["Reason"]
+
+
+def test_a_close_that_never_fills_is_repriced_then_sent_at_market():
+    st = {"held": {"SPY": 10.0}, "sent": [], "open": [], "refuse": set(), "session": "pre-market"}
+    eng, _ = run_checks(st, Flat(), 6)
+    kinds = [k for k, *_ in st["sent"]]
+    assert kinds == ["limit", "limit", "market"], st["sent"]
+
+
+def test_a_refused_opening_order_is_not_retried():
+    st = {"held": {}, "sent": [], "open": [], "refuse": {"market"}, "session": "regular"}
+    eng, alerts = run_checks(st, Flat(want=1), 4)
+    assert st["sent"] == [("market", "buy", 4)], st["sent"]
+    assert "Opening orders are not retried" in eng.state["trade_errors"][0]["Reason"]
+    assert eng.state["syms"]["SPY"]["desired"] == 0, "follows the broker: flat"
+
+
+def test_a_close_that_keeps_failing_gives_up_after_five_tries():
+    st = {"held": {"SPY": -5.0}, "sent": [], "open": [], "refuse": {"market"}, "session": "regular"}
+    eng, alerts = run_checks(st, Flat(), 8)
+    assert st["sent"] == [("market", "buy", 5.0)] * 5, st["sent"]
+    assert "Gave up after 5 tries to close SPY" in eng.state["trade_errors"][0]["Reason"]
+    assert eng.state["syms"]["SPY"]["desired"] == -1, "after giving up it follows the broker"
+    assert sum(k == "error" for k, _ in alerts) == 5
+
+
+def test_the_account_and_positions_refresh_every_minute_between_strategy_checks():
+    st = {"held": {"SPY": 3.0}, "sent": [], "open": [], "refuse": set(), "session": "regular"}
+    reads = []
+    fake = broker(st)
+    fake.update(account_summary=lambda tc: reads.append(time.time()) or {"Equity": 1.0, "Buying power": 1.0},
+                account_settings=lambda tc: {"Shorting enabled": True},
+                position_details=lambda tc: [{"Stock": s, "Shares": q} for s, q in st["held"].items()])
+    with mock.patch.multiple(alp, **fake), mock.patch.object(notify, "notify", lambda *a, **k: None), \
+            mock.patch.object(live_engine, "THREADED", True), mock.patch.object(live_engine, "ACCOUNT_EVERY", 0.5):
+        eng = engine_for(Flat(want=1))
+        eng.cfg = live_engine.replace(eng.cfg, refresh=1000.0, place=False)    # strategy checks hours apart
+        try:
+            deadline = time.time() + 15
+            while time.time() < deadline and len(reads) < 4:
+                time.sleep(0.1)
+            assert len(reads) >= 4, "the account is read again and again between strategy checks"
+            st["held"]["NVDA"] = -2.0                                       # a position opened by hand shows up
+            deadline = time.time() + 5
+            while time.time() < deadline and len(eng.state["position_details"]) < 2:
+                time.sleep(0.1)
+            assert {r["Stock"] for r in eng.state["position_details"]} == {"SPY", "NVDA"}
+            assert eng.state["positions"] == {"SPY": 3.0, "NVDA": -2.0}
+            assert eng.state["account_settings"] == {"Shorting enabled": True} and not eng.state["account_error"]
+            assert st["sent"] == [], "refreshing the account never trades"
+        finally:
+            eng.stop()
+            eng.thread.join(5)
+            live_engine.reset()
+
+
+def test_close_all_stops_trading_cancels_orders_and_closes_every_position():
+    """After hours: AAPL's limit closes fill; TSLA's limit is refused twice, then a market order closes it."""
+    st = {"held": {"AAPL": 5.0, "TSLA": -3.0}, "sent": [], "open": [], "refuse": set(), "session": "after-hours",
+          "cancel_all": 0}
+    fake = broker(st)
+    refused = {"n": 0}
+
+    def limit(tc, sym, qty, side, session, px):
+        st["sent"].append(("limit", sym, side, qty, px))
+        if sym == "TSLA":
+            refused["n"] += 1
+            raise RuntimeError(json.dumps({"code": 42210000, "message": "no shares to borrow back"}))
+        st["held"][sym] = 0.0                                        # fills at once
+        return NS(id=f"L{len(st['sent'])}", status="filled", symbol=sym, filled_qty=qty, filled_avg_price=px)
+
+    def market(tc, sym, qty, side):
+        st["sent"].append(("market", sym, side, qty, None))
+        st["held"][sym] = 0.0
+        return NS(id=f"M{len(st['sent'])}", status="filled", symbol=sym, filled_qty=qty, filled_avg_price=200.0)
+    fake.update(submit_any_hours=limit, submit_market=market,
+                cancel_all_orders=lambda tc: st.__setitem__("cancel_all", st["cancel_all"] + 1),
+                position_details=lambda tc: [{"Stock": s, "Shares": q, "Price": 100.0} for s, q in st["held"].items()
+                                             if q],
+                account_settings=lambda tc: {})
+    alerts = []
+    with mock.patch.multiple(alp, **fake), mock.patch.object(live_engine, "THREADED", False), \
+            mock.patch.object(notify, "notify", lambda kind, title, text, **k: alerts.append((kind, text))):
+        eng = engine_for(Flat(want=1))
+        try:
+            assert eng.state["running"]
+            eng.close_all(eng.cfg)
+            assert not eng.state["running"], "close all stops live trading first"
+            assert st["cancel_all"] == 1
+            for _ in range(4):
+                eng.flatten_step()
+        finally:
+            live_engine.reset()
+    assert st["sent"][0] == ("limit", "AAPL", "sell", 5.0, 99.4), st["sent"]                # 100 less 0.5 % cushion
+    tsla = [x for x in st["sent"] if x[1] == "TSLA"]
+    assert [x[0] for x in tsla] == ["limit", "limit", "market"] and tsla[-1][2] == "buy", tsla
+    assert st["held"] == {"AAPL": 0.0, "TSLA": 0.0} and eng.state["flatten"] == []
+    assert any("CLOSE ALL: finished" in line for line in eng.state["log"])
+    assert sum(k == "filled" for k, _ in alerts) == 2 and sum(k == "error" for k, _ in alerts) == 2, alerts
+
+
+def test_close_all_button_asks_first_then_closes_everything():
+    from test_profiles import Lab, ok, put
+    st = {"n": 200, "held": {"SPY": 4.0, "QQQ": -2.0}, "orders": [], "history": []}
+    fake = pretend_alpaca(st)
+    cancels = []
+    fake.update(open_orders=lambda tc, sym, exclude=None: [o for o in st["history"] if o.symbol == sym
+                                                           and o.status == "new"],
+                cancel_all_orders=lambda tc: cancels.append(1), account_settings=lambda tc: {"Shorting enabled": True},
+                position_details=lambda tc: [{"Stock": s, "Shares": q, "Price": 100.0} for s, q in st["held"].items()
+                                             if q])
+    with Lab() as lab, mock.patch.multiple(alp, **fake):
+        at = lab.app()
+        at.session_state["api_key"] = at.session_state["api_secret"] = "pretend"
+        put(at, "source", "Alpaca")
+        put(at, "live_symbols", "SPY")
+        ok(at.run())
+        assert any("Positions" in m.value and "all 2" in m.value for m in at.markdown), "positions show while stopped"
+        next(b for b in at.button if b.key == "close_all_btn").click()
+        ok(at.run())
+        assert not st["orders"] and not cancels, "nothing happens before you confirm"
+        assert any("Close all 2 positions" in e.value for e in at.error)
+        next(b for b in at.button if b.key == "close_all_yes").click()
+        ok(at.run())
+        assert cancels == [1]
+        assert sorted(st["orders"]) == [("QQQ", "buy", 2.0), ("SPY", "sell", 4.0)], st["orders"]
+        banner = next(m.value for m in at.markdown if 'class="live-banner"' in m.value)
+        assert "CLOSING ALL POSITIONS" in banner, banner
+        fill_all(st)
+        ok(at.run())
+        ok(at.run())
+        assert live_engine.get().state["flatten"] == []
+        banner = next(m.value for m in at.markdown if 'class="live-banner"' in m.value)
+        assert "IS STOPPED" in banner, banner
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
