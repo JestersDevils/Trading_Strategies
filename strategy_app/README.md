@@ -27,10 +27,13 @@ Every input has a tooltip (the ⓘ next to it) explaining what it does.
 |---|---|
 | Backtest | Metrics, price chart with indicator overlays, buy / sell / short / cover markers, stop and target lines, indicator panels, equity vs buy & hold, trade list (CSV download). |
 | Replay | Steps through the history bar by bar (play, pause, or drag the slider). Each step only uses bars up to that point, so you see what the strategy knew at the time. |
-| Live paper | Polls Alpaca, evaluates the strategy on each **closed** bar and, if you switch it on, sends orders to your paper account when the target position changes. Shows paper equity, position, event log and recent orders. |
+| Live paper | Runs one strategy on one or more stocks at once. Polls Alpaca, evaluates the strategy on each **closed** bar of every stock and, if you switch it on, sends orders to your paper account when a stock's target position changes. Shows paper equity, a table of every stock's position and signal, a chart of the stock you pick, the event log and recent orders. |
 | Data | The raw bars, with a CSV download. |
 
 ## Sidebar
+
+Turn on **Settings on the Live page** at the top of the sidebar to move every setting below onto the
+**⚙️ All settings** page inside the Live paper tab, together with the live trading settings. Turn it off to move them back.
 
 - **Category / Strategy**: 50 strategies in 13 families. The caption under each says what it does and which scripts it came from.
 - **Preset**: parameter sets taken from the original scripts, where a family had several.
@@ -81,9 +84,34 @@ automatically when a split or dividend changes them. The Data tab shows what is 
 Query the files yourself: `duckdb.sql("SELECT * FROM 'strategy_app/market_data/*.parquet'")`. Times (`ts`) are UTC. To move the
 folder or turn this off, edit `[storage]` in `settings.toml`.
 
+## Trading around the clock
+
+US stocks now trade 24 hours a day, Sunday 8 pm to Friday 8 pm ET. To see and trade all of it on an intraday chart:
+
+1. Turn off **Regular hours only** and turn on **Include overnight (8 pm–4 am ET)**. Overnight bars come from Alpaca's
+   overnight feed (BOATS) and are stored like other bars.
+2. Pick the **SIP** feed in the Alpaca connection settings. IEX only has bars from 8 am to 5 pm.
+3. On a free data plan SIP and overnight bars are 15 minutes late, so live signals outside regular hours come late too.
+
+The trading day runs 8 pm to 8 pm, as on the exchanges: overnight bars belong to the next day. "Flat at end of each
+day", daily results and indicators that reset each day follow it. Strategies built around the 9:30 open (opening
+range, the Brownian day trader) still trade only in regular hours.
+
 ## Live paper mode: what to know
 
 - The trading client is hard-wired to `paper=True`; this app cannot reach a live account.
+- **Stocks to trade**: one or more symbols, separated by commas or spaces (up to 30). Each stock is traded on its own
+  with the same strategy and settings. Adding or removing a stock pauses trading until you press **Restart**; stocks
+  that stay on the list keep their open trades.
+- **Order size** is either the same number of shares for every stock, or the same dollar amount (turned into whole
+  shares at the last close, so pricier stocks get fewer shares).
+- **Trade at any hour** (on by default): trades as soon as a signal appears, any time from Sunday 8 pm to Friday 8 pm
+  ET: overnight (8 pm–4 am), pre-market (4–9:30 am), regular (9:30 am–4 pm) and after-hours (4–8 pm). Outside regular
+  hours Alpaca only takes limit orders, so the app sends a day limit order marked for extended hours, priced
+  **Limit cushion %** past the current quote (or the last price when the quote looks stale), and cancels and re-sends
+  it at a fresh price if it has not filled after **Re-price after** seconds. Nothing is sent on weekends and market
+  holidays. Stop-entry orders only work in regular hours. Turn it off and orders sent outside regular hours wait for
+  the 9:30 open, as before.
 - Orders are off until you turn on the toggle. By default it only acts on signals that appear *after* you press Start.
   **Sync position on start** makes it take the strategy's current position immediately.
 - A reversal takes two polls: close the old position, then open the new one once the close has filled.

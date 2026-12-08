@@ -244,9 +244,15 @@ def _naive(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
     return index.tz_localize(None) if index.tz is not None else index
 
 
+def trade_day(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """The trading day of each bar. Days run 8 pm to 8 pm New York time, so overnight bars (8 pm - midnight)
+    belong to the next day, as on the exchanges. Bars from 4 am to 8 pm keep their calendar date."""
+    return (_naive(index) + pd.Timedelta(hours=4)).normalize()
+
+
 def prior_daily_rsi(close: pd.Series, length: int) -> pd.Series:
     """RSI of the most recent *completed* trading day, mapped onto every bar."""
-    days = _naive(close.index).normalize()
+    days = trade_day(close.index)
     daily = close.groupby(days).last()
     val = rsi(daily, length).shift(1)
     return pd.Series(val.reindex(days).to_numpy(), index=close.index)
@@ -683,14 +689,14 @@ def trailing_pivots(high: pd.Series, low: pd.Series, depth: int = 12, backstep: 
 def session_info(index: pd.DatetimeIndex) -> pd.DataFrame:
     """Per-bar date, minutes since midnight (New York), and whether it is the first bar of its day."""
     t = _naive(index)
-    day = t.normalize()
+    day = trade_day(index)
     first = np.r_[True, np.asarray(day[1:] != day[:-1])] if len(day) else np.array([], bool)
     return pd.DataFrame({"day": day, "minute": np.asarray(t.hour * 60 + t.minute), "first": first}, index=index)
 
 
 def prior_day_levels(df: pd.DataFrame) -> pd.DataFrame:
     """Previous session's high, low and close mapped onto every bar of the current session."""
-    day = _naive(df.index).normalize()
+    day = trade_day(df.index)
     g = df.groupby(day)
     d = pd.DataFrame({"high": g.high.max(), "low": g.low.min(), "close": g.close.last()}).shift(1)
     m = d.reindex(day)

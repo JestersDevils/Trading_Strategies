@@ -266,8 +266,8 @@ def test_live_trading_takes_new_settings_at_the_next_bar():
         st["orders"].append((side, qty))
         st["held"] += qty if side == "buy" else -qty
         return mock.Mock(status="filled")
-    fakes = dict(data_client=lambda *a: None, trading_client=lambda *a: None, market_is_open=lambda tc: (True, ""),
-                 account_summary=lambda tc: {"Equity": 1.0, "Buying power": 1.0}, position_qty=lambda tc, s: st["held"],
+    fakes = dict(data_client=lambda *a: None, trading_client=lambda *a: None, market_session=lambda tc: ("regular", ""),
+                 account_summary=lambda tc: {"Equity": 1.0, "Buying power": 1.0}, all_positions=lambda tc: {"SPY": st["held"]},
                  fetch_bars=lambda *a, **k: every.iloc[:st["n"]], drop_incomplete_last_bar=lambda b, tf: b,
                  open_orders=lambda *a, **k: [], submit_market=market, cancel_order=lambda *a: None,
                  recent_orders=lambda *a, **k: pd.DataFrame())
@@ -320,7 +320,7 @@ def test_live_trading_takes_new_settings_at_the_next_bar():
             put(at, key, base + 1)
             bar(207)
             assert st["orders"][1:] == [("sell", 25)], st["orders"]
-            put(at, "symbol", "AAPL")
+            put(at, "live_symbols", "AAPL")
             bar(208)
             assert any("paused" in x.value for x in at.warning) and len(st["orders"]) == 2
             text, start, stop = look()
@@ -331,7 +331,7 @@ def test_live_trading_takes_new_settings_at_the_next_bar():
             look()[1].click()
             ok(at.run())
             assert "IS RUNNING" in look()[0]
-            with mock.patch.object(alp, "market_is_open", side_effect=RuntimeError("<b>no internet</b>")):
+            with mock.patch.object(alp, "market_session", side_effect=RuntimeError("<b>no internet</b>")):
                 ok(at.run())
                 assert "HAS A PROBLEM" in look()[0] and "<b>no internet" not in look()[0]
             ok(at.run())
@@ -340,6 +340,71 @@ def test_live_trading_takes_new_settings_at_the_next_bar():
             ok(at.run())
             text, start, stop = look()
             assert "IS STOPPED" in text and not start.disabled and stop.disabled and len(st["orders"]) == 2
+
+
+def test_live_trading_several_stocks_with_settings_on_the_live_page():
+    """One strategy on two stocks, sized in dollars, with every setting on the Live page. Nothing is sent anywhere."""
+    import numpy as np
+    import pandas as pd
+    import data as alp
+    from strategies import Signals
+    ix = pd.bdate_range("2024-01-01", periods=300, tz="America/New_York")
+    price = {"SPY": 100.0, "NVDA": 50.0, "AMD": 400.0}
+    st = {"n": 200, "held": {}, "orders": []}
+
+    def bars(dc, sym, *a, **k):
+        px = pd.Series(price[sym], index=ix[:st["n"]])
+        return pd.DataFrame({"open": px, "high": px + 1, "low": px - 1, "close": px, "volume": 1.0})
+
+    def market(tc, sym, qty, side):
+        st["orders"].append((sym, side, qty))
+        st["held"][sym] = st["held"].get(sym, 0) + (qty if side == "buy" else -qty)
+        return mock.Mock(status="filled")
+    fakes = dict(data_client=lambda *a: None, trading_client=lambda *a: None, market_session=lambda tc: ("regular", ""),
+                 account_summary=lambda tc: {"Equity": 1.0, "Buying power": 1.0},
+                 all_positions=lambda tc: dict(st["held"]), fetch_bars=bars, drop_incomplete_last_bar=lambda b, tf: b,
+                 open_orders=lambda *a, **k: [], submit_market=market, cancel_order=lambda *a: None,
+                 recent_orders=lambda *a, **k: pd.DataFrame())
+    with Lab() as lab, mock.patch.multiple(alp, **fakes):
+        at = lab.app()
+        put(at, "settings_on_live", True)
+        sidebar = {x.key for kind in ("selectbox", "number_input", "checkbox") for x in at.sidebar.get(kind)}
+        assert "category" not in sidebar and "risk::slippage" not in sidebar, sidebar
+        assert any("⚙️ All settings" in t.label for t in at.tabs)
+        s = current(at)
+
+        def run(self, df, **kw):
+            e = pd.Series(np.arange(len(df)) == 204, index=df.index)          # buy at bar 204
+            return Signals(entry=e, exit=e & False)
+        with mock.patch.object(type(s), "run", run), mock.patch.object(type(s), "warmup", lambda *a: 5), \
+                mock.patch.object(type(s), "version", lambda *a: "v"):
+            at.session_state["api_key"] = at.session_state["api_secret"] = "pretend"
+            put(at, "source", "Alpaca")
+            put(at, "live_lookback", 300)
+            put(at, "live_symbols", "spy, NVDA nvda bad$")
+            assert any("Not valid symbols: BAD$" in x.value for x in at.error)
+            put(at, "live_symbols", "spy, NVDA")
+            put(at, "live_size_by", "Dollars")
+            put(at, "live_dollars", 1000.0)
+            put(at, "live_place", True)
+            next(b for b in at.button if b.key == "live_start_btn").click()
+            ok(at.run())
+            assert set(at.session_state["live"]["syms"]) == {"SPY", "NVDA"} and not st["orders"]
+            st["n"] = 205
+            ok(at.run())
+            assert sorted(st["orders"]) == [("NVDA", "buy", 20), ("SPY", "buy", 10)], st["orders"]
+            assert any("SPY, NVDA" in m.value for m in at.markdown if 'class="live-banner"' in m.value)
+            put(at, "live_symbols", "SPY NVDA AMD")                           # adding a stock pauses until Restart
+            assert any("IS PAUSED" in m.value for m in at.markdown)
+            next(b for b in at.button if b.key == "live_start_btn").click()
+            ok(at.run())
+            lv = at.session_state["live"]
+            assert lv["syms"]["SPY"]["desired"] == 1 and lv["syms"]["AMD"]["desired"] is None, "kept the open trades"
+            st["n"] = 206
+            ok(at.run())
+            assert len(st["orders"]) == 2, "no new orders: AMD waits for its own signal"
+        put(at, "settings_on_live", False)
+        assert "category" in {x.key for x in at.sidebar.selectbox}
 
 
 if __name__ == "__main__":

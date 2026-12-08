@@ -230,3 +230,24 @@ def delete(symbol: str) -> None:
         if path.name.rsplit("_", 2)[0] == symbol.upper():
             with locked(path):
                 path.unlink(missing_ok=True)
+
+
+def get_bars_any_hours(client, symbol, tf, start, end=None, feed="iex", regular_hours=True, overnight=False,
+                       fetch_night=None) -> pd.DataFrame:
+    """get_bars, plus the overnight session (8 pm - 4 am ET) from the overnight feed when asked for.
+
+    The overnight feed is stored like any other feed. On a free data plan it is 15 minutes late."""
+    global last_error
+    if regular_hours or not overnight or not alp.is_intraday(tf):
+        return get_bars(client, symbol, tf, start, end, feed, regular_hours)
+    day = get_bars(client, symbol, tf, start, end, feed, False)
+    day_error = last_error
+    late = min(end or datetime.now(timezone.utc), datetime.now(timezone.utc) - timedelta(minutes=16))
+    try:
+        night = get_bars(client, symbol, tf, start, late, alp.NIGHT_FEED, False, fetch=fetch_night) if late > start \
+            else day.iloc[:0]
+        last_error = day_error or last_error
+    except Exception as e:                       # no overnight data for this symbol or plan: keep the day bars
+        last_error = f"No overnight bars: {str(e).strip().splitlines()[0][:160]}"
+        return day
+    return alp.merge_overnight(day, night)

@@ -4,18 +4,27 @@ Keys are only ever passed in from the app's session; this module writes nothing 
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+import time as _time
+import uuid
+from datetime import date, datetime, timedelta, timezone
 
+import numpy as np
 import pandas as pd
 from alpaca.data.enums import Adjustment, DataFeed
 from alpaca.data.historical import StockHistoricalDataClient
-from alpaca.data.requests import StockBarsRequest
+from alpaca.data.requests import StockBarsRequest, StockLatestQuoteRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
-from alpaca.trading.requests import GetOrdersRequest, MarketOrderRequest, StopOrderRequest
+from alpaca.trading.requests import (GetCalendarRequest, GetOrdersRequest, LimitOrderRequest, MarketOrderRequest,
+                                     StopOrderRequest)
 
 NY = "America/New_York"
+NIGHT_FEED = "boats"          # Blue Ocean ATS: the overnight session, 8 pm - 4 am ET
+ORDER_TAG = "slab-"           # client order ids of orders this app sends
+SESSIONS = {"overnight": "Overnight (8 pm - 4 am ET)", "pre-market": "Pre-market (4 - 9:30 am ET)",
+            "regular": "Regular hours (9:30 am - 4 pm ET)", "after-hours": "After-hours (4 - 8 pm ET)",
+            "closed": "Closed (weekend or holiday)"}
 
 TIMEFRAMES: dict[str, tuple[int, TimeFrameUnit]] = {
     "1 Min": (1, TimeFrameUnit.Minute),
@@ -76,6 +85,41 @@ def fetch_bars(client: StockHistoricalDataClient, symbol: str, tf_label: str,
     return regular_only(df, tf_label) if regular_hours else df
 
 
+def in_overnight(index: pd.DatetimeIndex) -> np.ndarray:
+    """Bars in the overnight session, 8 pm - 4 am New York time."""
+    t = index.tz_convert(NY) if index.tz is not None else index
+    m = np.asarray(t.hour * 60 + t.minute)
+    return (m >= 20 * 60) | (m < 4 * 60)
+
+
+def merge_overnight(day: pd.DataFrame, night: pd.DataFrame) -> pd.DataFrame:
+    """Day-feed bars from 4 am to 8 pm plus overnight-feed bars from 8 pm to 4 am (day-feed bars fill any gaps)."""
+    if night is None or night.empty:
+        return day
+    if day is None or day.empty:
+        return night[in_overnight(night.index)]
+    night = night[in_overnight(night.index)]
+    gaps = day[in_overnight(day.index) & ~day.index.isin(night.index)]
+    out = pd.concat([day[~in_overnight(day.index)], night, gaps]).sort_index()
+    return out[~out.index.duplicated(keep="first")]
+
+
+def fetch_recent(client, symbol: str, tf_label: str, start: datetime, feed: str = "iex",
+                 regular_hours: bool = True, overnight: bool = False) -> pd.DataFrame:
+    """Bars up to now for the live loop. SIP and overnight bars fall back to 16 minutes ago on a free data plan."""
+    def get(f):
+        try:
+            return fetch_bars(client, symbol, tf_label, start, None, f, False)
+        except Exception as e:
+            if not any(w in str(e).lower() for w in ("subscription", "recent", "403")):
+                raise
+            return fetch_bars(client, symbol, tf_label, start, datetime.now(timezone.utc) - timedelta(minutes=16), f, False)
+    df = get(feed)
+    if overnight and not regular_hours and is_intraday(tf_label):
+        df = merge_overnight(df, get(NIGHT_FEED))
+    return regular_only(df, tf_label) if regular_hours else df
+
+
 def regular_only(df: pd.DataFrame, tf_label: str) -> pd.DataFrame:
     if len(df) and is_intraday(tf_label):
         # Keep bars whose interval overlaps 9:30-16:00 ET (hourly bars are labelled 9:00, 10:00, ...).
@@ -118,6 +162,11 @@ def position_qty(tc: TradingClient, symbol: str) -> float:
     return 0.0
 
 
+def all_positions(tc: TradingClient) -> dict[str, float]:
+    """Shares held in each stock (negative = short), with one request."""
+    return {p.symbol: float(p.qty) for p in tc.get_all_positions()}
+
+
 def market_is_open(tc: TradingClient) -> tuple[bool, str]:
     clock = tc.get_clock()
     nxt = clock.next_open if not clock.is_open else clock.next_close
@@ -125,10 +174,91 @@ def market_is_open(tc: TradingClient) -> tuple[bool, str]:
     return bool(clock.is_open), f"Market {'open' if clock.is_open else 'closed'} - {label} {pd.Timestamp(nxt).tz_convert(NY):%a %b %d %H:%M} ET"
 
 
+def session_at(now: datetime, calendar: dict) -> str:
+    """Which trading session `now` falls in: overnight, pre-market, regular, after-hours or closed.
+
+    calendar: {date: (session_open, open, close, session_close)} as minutes after midnight New York time.
+    The trading day runs 8 pm to 8 pm: the overnight session belongs to the next day's date."""
+    t = pd.Timestamp(now).tz_convert(NY)
+    day = (t + pd.Timedelta(hours=4)).date()
+    if day not in calendar:
+        return "closed"
+    s_open, r_open, r_close, s_close = calendar[day]
+    if t.date() < day:
+        return "overnight"
+    m = t.hour * 60 + t.minute
+    if m < s_open:
+        return "overnight"
+    if m < r_open:
+        return "pre-market"
+    if m < r_close:
+        return "regular"
+    if m < s_close:
+        return "after-hours"
+    return "closed"
+
+
+_calendar = {"at": 0.0, "days": {}}
+
+
+def trading_calendar(tc: TradingClient) -> dict:
+    """Session times for the next few weeks from Alpaca, refreshed every hour."""
+    if _time.time() - _calendar["at"] > 3600:
+        today = datetime.now(timezone.utc).astimezone().date()
+        mins = lambda x: int(str(x)[:2]) * 60 + int(str(x)[2:4])
+        days = {}
+        for c in tc.get_calendar(GetCalendarRequest(start=today - timedelta(days=3), end=today + timedelta(days=21))):
+            days[c.date] = (mins(c.session_open), c.open.hour * 60 + c.open.minute,
+                            c.close.hour * 60 + c.close.minute, mins(c.session_close))
+        _calendar.update(at=_time.time(), days=days)
+    return _calendar["days"]
+
+
+def market_session(tc: TradingClient) -> tuple[str, str]:
+    """(session, text for the screen)."""
+    session = session_at(datetime.now(timezone.utc), trading_calendar(tc))
+    clock = tc.get_clock()
+    nxt = clock.next_close if clock.is_open else clock.next_open
+    return session, (f"{SESSIONS[session]} · regular hours {'close' if clock.is_open else 'open'} "
+                     f"{pd.Timestamp(nxt).tz_convert(NY):%a %b %d %H:%M} ET")
+
+
+def latest_quote(client, symbol: str, feed: str, session: str) -> tuple[float, float]:
+    """(bid, ask) now; overnight quotes come from Alpaca's overnight feed. Zeros when there is no quote."""
+    try:
+        f = DataFeed.OVERNIGHT if session == "overnight" else DataFeed(feed if feed in ("iex", "sip") else "iex")
+        q = client.get_stock_latest_quote(StockLatestQuoteRequest(symbol_or_symbols=symbol.upper(), feed=f))
+        q = q[symbol.upper()] if isinstance(q, dict) else q
+        return float(q.bid_price or 0), float(q.ask_price or 0)
+    except Exception:
+        return 0.0, 0.0
+
+
+def limit_for(side: str, bid: float, ask: float, last: float, cushion_pct: float) -> float:
+    """A limit price that should fill at once: a cushion past the ask (buy) or bid (sell). The last price is used
+    instead when there is no quote, or the quote is crossed, wider than 2 % or more than 3 % from the last price."""
+    ref = (ask if side == "buy" else bid) or last
+    wide = bid and ask and (ask - bid) / ((ask + bid) / 2) > 0.02           # stale or empty book after hours
+    if ask and bid and ask < bid or wide or (last and abs(ref / last - 1) > 0.03):
+        ref = last                                                          # trust the last trade instead
+    px = ref * (1 + cushion_pct / 100) if side == "buy" else ref * (1 - cushion_pct / 100)
+    return round(px, 2) if px >= 1 else round(px, 4)
+
+
+def submit_any_hours(tc: TradingClient, symbol: str, qty: float, side: str, session: str, limit_price: float):
+    """A market order in regular hours; outside them a day limit order marked for extended hours."""
+    if session == "regular":
+        return submit_market(tc, symbol, qty, side)
+    order = LimitOrderRequest(symbol=symbol.upper(), qty=qty, side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
+                              time_in_force=TimeInForce.DAY, limit_price=limit_price, extended_hours=True,
+                              client_order_id=ORDER_TAG + uuid.uuid4().hex[:20])
+    return tc.submit_order(order)
+
+
 def submit_market(tc: TradingClient, symbol: str, qty: float, side: str):
     order = MarketOrderRequest(symbol=symbol.upper(), qty=qty,
                                side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
-                               time_in_force=TimeInForce.DAY)
+                               time_in_force=TimeInForce.DAY, client_order_id=ORDER_TAG + uuid.uuid4().hex[:20])
     return tc.submit_order(order)
 
 
@@ -136,7 +266,8 @@ def submit_stop(tc: TradingClient, symbol: str, qty: float, side: str, stop_pric
     """Stop-entry order (buy stop above / sell stop below the market), valid for the day."""
     order = StopOrderRequest(symbol=symbol.upper(), qty=qty,
                              side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
-                             time_in_force=TimeInForce.DAY, stop_price=stop_price)
+                             time_in_force=TimeInForce.DAY, stop_price=stop_price,
+                             client_order_id=ORDER_TAG + uuid.uuid4().hex[:20])
     return tc.submit_order(order)
 
 
@@ -150,6 +281,16 @@ def cancel_order(tc: TradingClient, order_id: str) -> None:
 def open_orders(tc: TradingClient, symbol: str, exclude: str | None = None) -> list:
     orders = tc.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol.upper()]))
     return [o for o in orders if str(o.id) != str(exclude)]
+
+
+def is_ours(order) -> bool:
+    return str(getattr(order, "client_order_id", "") or "").startswith(ORDER_TAG)
+
+
+def order_age(order) -> float:
+    """Seconds since the order was submitted."""
+    when = getattr(order, "submitted_at", None) or getattr(order, "created_at", None)
+    return (datetime.now(timezone.utc) - pd.Timestamp(when).to_pydatetime()).total_seconds() if when else 0.0
 
 
 def recent_orders(tc: TradingClient, symbol: str, limit: int = 20) -> pd.DataFrame:

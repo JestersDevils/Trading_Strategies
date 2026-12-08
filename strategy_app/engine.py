@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from indicators import atr as atr_fn
+from indicators import atr as atr_fn, trade_day
 
 
 @dataclass
@@ -83,7 +83,7 @@ def backtest(df: pd.DataFrame, sig, s: Settings) -> Result:
     slip = s.slippage_bps / 10_000.0
     session_end = np.zeros(n, dtype=bool)
     if s.eod_flat and n:
-        days = (idx.tz_localize(None) if idx.tz is not None else idx).normalize()
+        days = trade_day(idx)                    # 8 pm to 8 pm, so an overnight session is not cut at midnight
         session_end[:-1] = days[1:] != days[:-1]
 
     cash, qty = s.start_equity, 0.0              # qty is signed: >0 long, <0 short
@@ -243,7 +243,7 @@ def metrics(trades: pd.DataFrame, equity: pd.Series, close: pd.Series, s: Settin
         return {}
     start, end = s.start_equity, eq.iloc[-1]
     days = max((eq.index[-1] - eq.index[0]).total_seconds() / 86400, 1e-9)
-    daily = eq.groupby((eq.index.tz_localize(None) if eq.index.tz is not None else eq.index).normalize()).last()
+    daily = eq.groupby(trade_day(eq.index)).last()
     rets = daily.pct_change().dropna()
     downside = np.sqrt((np.minimum(rets, 0) ** 2).mean()) if len(rets) else 0
     dd = (eq / eq.cummax() - 1).min() * 100
