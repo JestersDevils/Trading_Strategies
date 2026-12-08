@@ -376,6 +376,37 @@ def test_close_all_button_asks_first_then_closes_everything():
         assert "IS STOPPED" in banner, banner
 
 
+def test_clicking_a_position_opens_its_chart_in_a_pop_up():
+    from test_profiles import Lab, ok, put
+    st = {"n": 250, "held": {"SPY": 4.0}, "orders": [], "history": []}
+    fake = pretend_alpaca(st)
+    fill_time = IX[240].tz_convert("UTC")
+    st["history"].append(NS(id="f1", symbol="SPY", status="filled", client_order_id=alp.ORDER_TAG + "f1", side="buy",
+                            qty=4, filled_qty=4, filled_avg_price=99.5, order_type="market", type="market",
+                            limit_price=None, stop_price=None, extended_hours=False, submitted_at=fill_time,
+                            created_at=None, filled_at=fill_time, failed_at=None))
+    fake.update(account_settings=lambda tc: {},
+                position_details=lambda tc: [{"Stock": "SPY", "Shares": 4.0, "Avg price": 99.5, "Price": 100.0,
+                                              "Market value": 400.0, "Unrealized P&L": 2.0, "P&L %": 0.5,
+                                              "Today P&L": 1.0}])
+    with Lab() as lab, mock.patch.multiple(alp, **fake):
+        at = lab.app()
+        at.session_state["api_key"] = at.session_state["api_secret"] = "pretend"
+        put(at, "source", "Alpaca")
+        put(at, "live_symbols", "SPY")
+        ok(at.run())
+        assert any("Click a row to open its chart" in c.value for c in at.caption)
+        at.session_state["pos_chart"] = "SPY"                          # what a click on the SPY row sets
+        ok(at.run())
+        figs = [p for p in at.get("plotly_chart") if "pos_chart_fig" in str(p.proto.id)]
+        assert figs, "the pop-up shows the chart"
+        spec = json.loads(figs[0].proto.spec)
+        names = [t.get("name") for t in spec["data"]]
+        assert "Buy fills" in names, names
+        assert any("Avg 99.50" in (a.get("text") or "") for a in spec["layout"].get("annotations", []))
+        assert any("Unrealized P&L" in m.label for m in at.metric)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

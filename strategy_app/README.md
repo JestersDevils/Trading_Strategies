@@ -155,6 +155,10 @@ range, the Brownian day trader) still trade only in regular hours.
   long as the page is open): equity, buying power, every position in the account with its average price, current
   price and profit, the order history, and the account's settings (shorting, margin, day-trade limits, blocks) under
   **Account settings**.
+- **Position charts**: click a row in the Positions table to open that stock's chart in a pop-up window: price bars
+  (any timeframe, 50–1500 bars), your average price as a dashed line, and every fill of that stock in the account as
+  triangles (hover to see whether the app or you sent it). When live trading runs that stock on the same timeframe, the
+  strategy's own lines and stops are drawn too. Close it with the ✕ or Esc.
 - **Close all positions** (under the positions table) asks you to confirm, then stops live trading, cancels every open
   order in the account (including ones you placed by hand) and closes every position, using the same closing rules
   as above: market orders in regular hours; outside them limit orders first, then a market order. The banner shows

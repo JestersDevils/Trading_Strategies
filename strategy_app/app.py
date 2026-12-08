@@ -1027,6 +1027,76 @@ with live_main:
         if not live_paused and live_cfg is not None:
             eng.update(live_cfg)
 
+    def close_pos_chart():
+        ss["pos_chart"] = None
+        ss["pos_tbl_n"] = ss.get("pos_tbl_n", 0) + 1         # a fresh table, so the same row can be clicked again
+
+    @st.dialog("Position chart", width="large", on_dismiss=close_pos_chart)
+    def position_chart(sym: str, cfg):
+        """A pop-up chart of one position: price bars, the strategy's lines when it trades this stock, the average
+        price paid, and every fill of this stock in the account."""
+        lv = eng.state
+        pos = next((r for r in lv.get("position_details") or [] if r["Stock"] == sym), None)
+        head = st.columns([2, 1, 1, 1, 1])
+        head[0].markdown(f"### {sym}")
+        if pos:
+            pl = pos.get("Unrealized P&L")
+            head[1].metric("Shares", f"{pos['Shares']:g}", help="Negative = short.")
+            head[2].metric("Avg price", f"{pos['Avg price']:.2f}" if pos.get("Avg price") else "–")
+            head[3].metric("Price", f"{pos['Price']:.2f}" if pos.get("Price") else "–")
+            head[4].metric("Unrealized P&L", f"${pl:,.2f}" if pl is not None else "–",
+                           f"{pos['P&L %']:+.2f}%" if pos.get("P&L %") is not None else None)
+        else:
+            head[1].caption("No position now.")
+        tfs = list(alp.TIMEFRAMES)
+        c1, c2, c3 = st.columns([2, 3, 1])
+        tf_ = c1.selectbox("Timeframe", tfs, index=tfs.index(cfg.tf) if cfg.tf in tfs else 0, key="pos_chart_tf")
+        n_bars = c2.slider("Bars", 50, 1500, 300, step=50, key="pos_chart_bars")
+        c3.button("Refresh", key="pos_chart_refresh", help="Download the newest bars again.")
+        intra = alp.is_intraday(tf_)
+        try:
+            _, dc = cfg.clients()
+            span = alp.bar_duration(tf_) * n_bars
+            start = datetime.now(timezone.utc) - (span * 5.8 if intra else span * 1.6) - timedelta(days=5)
+            bars = cfg.bk.fetch_recent(dc, sym, tf_, start, cfg.bar_feed, cfg.regular, cfg.overnight).iloc[-n_bars:]
+        except Exception as e:
+            st.error(f"Could not download {sym} bars from {cfg.broker}: {alp.error_text(e)}")
+            return
+        if bars.empty:
+            st.info(f"{cfg.broker} returned no {tf_} bars for {sym}.")
+            return
+        sig_, stops_, targets_ = None, None, None
+        if sym in cfg.stocks and tf_ == cfg.tf:                     # show the strategy's own lines and stops
+            try:
+                p_ = cfg.params[sym]
+                sig_ = cfg.strategy.run(bars, **p_)
+                r_ = backtest(bars, sig_, replace(cfg.settings, eod_flat=False, warmup=cfg.strategy.warmup(p_)))
+                stops_, targets_ = r_.stops, r_.targets
+            except Exception as e:
+                st.caption(f"Strategy lines not shown: {alp.error_text(e)}")
+        fig = build_figure(bars, sig_, None, None, stops_, intra, title=f"{sym} {tf_}", height=620, targets=targets_)
+        if pos and pos.get("Avg price"):
+            fig.add_hline(y=pos["Avg price"], line_dash="dash", line_color="#6366f1", row=1, col=1,
+                          annotation_text=f"Avg {pos['Avg price']:.2f}", annotation_position="top left")
+        fills = [o for o in lv.get("history") or [] if o.symbol == sym and o.filled_at and o.filled_avg_price]
+        first = bars.index[0]
+        fills = [o for o in fills if pd.Timestamp(o.filled_at).tz_convert(first.tz or alp.NY) >= first]
+        for side, sym_mark, color in (("buy", "triangle-up", "#16a34a"), ("sell", "triangle-down", "#dc2626")):
+            these = [o for o in fills if str(getattr(o.side, "value", o.side)).lower() == side]
+            if these:
+                t_ = pd.DatetimeIndex([pd.Timestamp(o.filled_at).tz_convert(first.tz or alp.NY) for o in these])
+                fig.add_scatter(x=t_.tz_localize(None), y=[float(o.filled_avg_price) for o in these], mode="markers",
+                                name=f"{side.title()} fills", row=1, col=1,
+                                marker=dict(symbol=sym_mark, size=13, color=color, line=dict(width=1, color="white")),
+                                customdata=[[float(o.filled_qty or 0), "app" if alp.is_ours(o) else "by hand"]
+                                            for o in these],
+                                hovertemplate=side.title() + " %{customdata[0]:g} @ %{y:.2f}<br>%{x}<br>"
+                                              "sent %{customdata[1]}<extra></extra>")
+        st.plotly_chart(fig, width="stretch", key="pos_chart_fig")
+        st.caption(f"{len(bars)} {tf_} bars from {cfg.broker} · triangles are this stock's fills in the account"
+                   + (" · dashed line is your average price" if pos else "")
+                   + (" · strategy lines are shown because live trading uses this stock and timeframe" if sig_ else ""))
+
     if live_cfg is not None:
         @st.fragment(run_every=(min(5.0, float(live_cfg.refresh)) if live_engine.THREADED else float(live_cfg.refresh))
                      if eng.state["running"] else live_engine.ACCOUNT_EVERY)
@@ -1089,9 +1159,16 @@ with live_main:
                         ss["confirm_close_all"] = False
                         st.rerun()
             if details:
-                pc.dataframe(pd.DataFrame(details), width="stretch", hide_index=True,
-                             column_config={c: st.column_config.NumberColumn(format="%.2f")
-                                            for c in ("Avg price", "Price", "Market value", "Unrealized P&L", "Today P&L")})
+                picked = pc.dataframe(pd.DataFrame(details), width="stretch", hide_index=True, on_select="rerun",
+                                      selection_mode="single-row", key=f"pos_tbl_{ss.get('pos_tbl_n', 0)}",
+                                      column_config={c: st.column_config.NumberColumn(format="%.2f")
+                                                     for c in ("Avg price", "Price", "Market value", "Unrealized P&L",
+                                                               "Today P&L")})
+                pc.caption("Click a row to open its chart.")
+                rows_ = picked.selection.rows if picked else []
+                if rows_ and rows_[0] < len(details) and ss.get("pos_chart") != details[rows_[0]]["Stock"]:
+                    ss["pos_chart"] = details[rows_[0]]["Stock"]
+                    st.rerun()                                     # the pop-up opens from the full page
             else:
                 pc.caption("No open positions.")
             with sc.expander("Account settings", expanded=False):
@@ -1143,6 +1220,8 @@ with live_main:
 
         with live_main:
             live_view()
+        if ss.get("pos_chart"):
+            position_chart(ss["pos_chart"], live_cfg)
 
 
 @st.fragment(run_every=2.0)
