@@ -395,7 +395,7 @@ def order_view(trade) -> SimpleNamespace:
         failed_at=when if status == "rejected" else None, reason=_reason(trade), trade=trade)
 
 
-def _place(sess: Session, symbol: str, make_order, exchange: str = "SMART") -> SimpleNamespace:
+def _place(sess: Session, symbol: str, make_order, exchange: str = "SMART", tag: str = alp.ORDER_TAG) -> SimpleNamespace:
     """Send one order to the paper account and wait a moment for IB's answer. Raises IBOrderError with IB's full
     reason if IB refuses it."""
     sess.ensure()
@@ -404,7 +404,7 @@ def _place(sess: Session, symbol: str, make_order, exchange: str = "SMART") -> S
 
     async def go():
         order = make_order(acct)
-        order.orderRef = alp.ORDER_TAG + uuid.uuid4().hex[:20]
+        order.orderRef = tag + uuid.uuid4().hex[:18]
         trade = sess.ib.placeOrder(contract, order)
         for _ in range(15):                           # up to 1.5 s for the first status or a refusal
             await asyncio.sleep(0.1)
@@ -431,6 +431,25 @@ def submit_stop(sess: Session, symbol: str, qty: float, side: str, stop_price: f
     """Stop-entry order (buy stop above / sell stop below the market), valid for the day."""
     from ib_async import StopOrder
     return _place(sess, symbol, lambda acct: StopOrder(_action(side), qty, stop_price, tif="DAY", account=acct))
+
+
+def submit_exits(sess: Session, symbol: str, qty: float, side: str, stop: float | None = None,
+                 target: float | None = None):
+    """Stop loss and/or take profit for an open position, kept at IB until cancelled (GTC), in one OCA group: when
+    one fills IB cancels the other. Returns the first order; its `legs` hold the second."""
+    from ib_async import LimitOrder, StopOrder
+    group = alp.EXIT_TAG + uuid.uuid4().hex[:12]
+    makers = []
+    if stop:
+        makers.append(lambda acct: StopOrder(_action(side), qty, round(float(stop), 2), tif="GTC", account=acct,
+                                             ocaGroup=group, ocaType=1))
+    if target:
+        makers.append(lambda acct: LimitOrder(_action(side), qty, round(float(target), 2), tif="GTC", outsideRth=True,
+                                              account=acct, ocaGroup=group, ocaType=1))
+    views = [_place(sess, symbol, m, tag=alp.EXIT_TAG) for m in makers]
+    first = views[0]
+    first.legs = views[1:]
+    return first
 
 
 def submit_any_hours(sess: Session, symbol: str, qty: float, side: str, session: str, limit_price: float):

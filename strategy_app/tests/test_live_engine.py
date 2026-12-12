@@ -173,7 +173,7 @@ class Flat:
 
     def run(self, df, **kw):
         e = pd.Series(self.want > 0, index=df.index)
-        return Signals(entry=e, exit=e & False)
+        return Signals(entry=e, exit=pd.Series(self.want < 0, index=df.index))      # with direction short: a short
 
     def warmup(self, p):
         return 5
@@ -405,6 +405,138 @@ def test_clicking_a_position_opens_its_chart_in_a_pop_up():
         assert "Buy fills" in names, names
         assert any("Avg 99.50" in (a.get("text") or "") for a in spec["layout"].get("annotations", []))
         assert any("Unrealized P&L" in m.label for m in at.metric)
+
+
+# ---------------------------------------------------------------- stop loss / take profit kept at the broker
+def exits_broker(st):
+    """broker() plus exit orders, average prices and a quote that the test can move."""
+    fake = broker(st)
+    st.setdefault("calls", [])
+
+    def submit_exits(tc, sym, qty, side, stop=None, target=None):
+        st["calls"].append(("exits", sym, side, qty, stop, target))
+        if st.get("refuse_exits"):
+            raise RuntimeError(json.dumps({"code": 40310000, "message": "exit orders refused"}))
+        n = len(st["calls"])
+        leg = NS(id=f"x{n}b", symbol=sym, client_order_id="alpaca-leg", side=side, qty=qty, order_type="stop",
+                 status="held", submitted_at=pd.Timestamp.now(tz="UTC"), limit_price=None)
+        o = NS(id=f"x{n}", symbol=sym, status="new", client_order_id=alp.EXIT_TAG + str(n), side=side, qty=qty,
+               order_type="limit", limit_price=target, submitted_at=pd.Timestamp.now(tz="UTC"), legs=[leg])
+        st["open"] += [o, leg]
+        return o
+
+    def cancel(tc, oid):
+        st["calls"].append(("cancel", oid))
+        st["open"][:] = [o for o in st["open"] if o.id != oid and not (oid.startswith("x") and o.id == oid + "b")]
+
+    def market(tc, sym, qty, side):
+        st["calls"].append(("market", sym, side, qty))
+        if any(alp.is_exit(o) for o in st["open"]):
+            raise RuntimeError(json.dumps({"code": 40310000, "message": "insufficient qty available for order"}))
+        st["held"][sym] = 0.0
+        return NS(id=f"m{len(st['calls'])}", status="filled", symbol=sym, filled_qty=qty, filled_avg_price=100.0)
+
+    def limit(tc, sym, qty, side, session, px):
+        st["calls"].append(("limit", sym, side, qty, px))
+        st["held"][sym] = 0.0
+        return NS(id=f"l{len(st['calls'])}", status="filled", symbol=sym, filled_qty=qty, filled_avg_price=px)
+    fake.update(submit_exits=submit_exits, cancel_order=cancel, submit_market=market, submit_any_hours=limit,
+                latest_quote=lambda *a, **k: st.get("quote", (0.0, 0.0)), account_settings=lambda tc: {},
+                position_details=lambda tc: [{"Stock": s_, "Shares": q, "Avg price": 100.0, "Price": 100.0}
+                                             for s_, q in st["held"].items() if q])
+    return fake
+
+
+def exits_engine(strat, sl=1.0, tp=2.0, **kw):
+    eng = engine_for(strat)
+    eng.cfg = live_engine.replace(eng.cfg, settings=live_engine.replace(eng.cfg.settings, global_stop_pct=sl,
+                                                                        global_target_pct=tp), **kw)
+    return eng
+
+
+def test_exits_are_kept_at_the_broker_and_a_filled_stop_is_followed():
+    st = {"held": {"SPY": 10.0}, "sent": [], "open": [], "refuse": set(), "session": "regular"}
+    alerts = []
+    with mock.patch.multiple(alp, **exits_broker(st)), mock.patch.object(live_engine, "THREADED", False), \
+            mock.patch.object(notify, "notify", lambda kind, title, text, **k: alerts.append((kind, text))):
+        eng = exits_engine(Flat(want=1))
+        try:
+            eng.poll()
+            eng.poll()
+            assert [c for c in st["calls"] if c[0] == "exits"] == [("exits", "SPY", "sell", 10.0, 99.0, 102.0)], \
+                st["calls"]
+            assert eng.state["syms"]["SPY"]["exits"]["ids"] == ["x1", "x1b"]
+            assert any("stop loss 99 / take profit 102" in t for k, t in alerts if k == "attempted"), alerts
+            # the broker's stop fills: the position is gone and the app does not buy it back
+            st["held"]["SPY"] = 0.0
+            st["open"].clear()
+            eng.poll()
+            eng.poll()
+            assert not [c for c in st["calls"] if c[0] in ("market", "limit")], st["calls"]
+            assert eng.state["syms"]["SPY"]["desired"] == 0 and "exits" not in eng.state["syms"]["SPY"]
+        finally:
+            eng.stop()
+            live_engine.reset()
+
+
+def test_a_strategy_exit_cancels_the_broker_exits_first():
+    st = {"held": {"SPY": 10.0}, "sent": [], "open": [], "refuse": set(), "session": "regular"}
+    with mock.patch.multiple(alp, **exits_broker(st)), mock.patch.object(live_engine, "THREADED", False), \
+            mock.patch.object(notify, "notify", lambda *a, **k: None):
+        eng = exits_engine(Flat(want=1))
+        try:
+            eng.poll()
+            eng.state["syms"]["SPY"]["desired"] = 0                  # the strategy says get out
+            eng.poll()
+        finally:
+            eng.stop()
+            live_engine.reset()
+    kinds = [c[0] for c in st["calls"]]
+    assert kinds[0] == "exits" and kinds[-1] == "market" and set(kinds[1:-1]) == {"cancel"}, st["calls"]
+    assert st["held"]["SPY"] == 0.0
+
+
+def test_outside_regular_hours_the_app_watches_the_levels():
+    st = {"held": {"SPY": 10.0}, "sent": [], "open": [], "refuse": set(), "session": "after-hours",
+          "quote": (100.4, 100.6)}
+    with mock.patch.multiple(alp, **exits_broker(st)), mock.patch.object(live_engine, "THREADED", False), \
+            mock.patch.object(notify, "notify", lambda *a, **k: None):
+        eng = exits_engine(Flat(want=1))
+        try:
+            eng.poll()
+            assert [c[0] for c in st["calls"]] == ["exits"], "placed (they trigger once regular hours start)"
+            st["quote"] = (98.7, 98.9)                                 # below the 99 stop loss after hours
+            eng.poll()
+            eng.poll()
+        finally:
+            eng.stop()
+            live_engine.reset()
+    kinds = [c[0] for c in st["calls"]]
+    assert kinds[0] == "exits" and kinds[-1] == "limit" and set(kinds[1:-1]) == {"cancel"}, st["calls"]
+    assert st["calls"][-1][2] == "sell" and st["held"]["SPY"] == 0.0
+    assert any("stop loss 99 reached" in line for line in eng.state["log"])
+
+
+def test_refused_exit_orders_are_watched_by_the_app_instead():
+    st = {"held": {"SPY": -5.0}, "sent": [], "open": [], "refuse": set(), "session": "regular",
+          "refuse_exits": True, "quote": (100.0, 100.2)}
+    with mock.patch.multiple(alp, **exits_broker(st)), mock.patch.object(live_engine, "THREADED", False), \
+            mock.patch.object(notify, "notify", lambda *a, **k: None):
+        eng = exits_engine(Flat(want=-1), sl=0.0, tp=0.5)
+        eng.cfg = live_engine.replace(eng.cfg, direction="short",
+                                      settings=live_engine.replace(eng.cfg.settings, direction="short"))
+        try:
+            eng.poll()
+            eng.poll()
+            assert [c for c in st["calls"] if c[0] == "exits"] == [("exits", "SPY", "buy", 5.0, None, 99.5)], \
+                "a short's take profit is below; refused once, not re-sent every check"
+            assert "watches these levels itself" in eng.state["trade_errors"][0]["Reason"]
+            st["quote"] = (99.3, 99.4)                                 # the take profit is reached
+            eng.poll()
+        finally:
+            eng.stop()
+            live_engine.reset()
+    assert st["calls"][-1][0] == "market" and st["calls"][-1][2] == "buy" and st["held"]["SPY"] == 0.0
 
 
 if __name__ == "__main__":

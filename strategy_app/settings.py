@@ -4,6 +4,9 @@ app defaults.
 settings.toml is git-ignored, so the keys never get committed. settings.example.toml is
 the committed template. Values in settings.toml win over the ALPACA_API_KEY /
 ALPACA_SECRET_KEY environment variables.
+
+The Odds API key is shared with NFL Lines Lab (nfl_lines_lab/.env, ODDS_API_KEY): one key and one monthly credit
+budget for both apps. That file wins when it has a key; saving the key here writes it there too.
 """
 from __future__ import annotations
 
@@ -18,6 +21,7 @@ DEFAULTS = {
     "ib": {"host": "127.0.0.1", "port": "7497", "client_id": "27", "account": ""},
     "defaults": {"symbol": "SPY", "timeframe": "1 Day"},
     "storage": {"enabled": "true", "folder": ""},
+    "odds": {"api_key": ""},
 }
 
 TEMPLATE = '''# Strategy Lab settings. This file is git-ignored: your keys stay on this computer.
@@ -40,6 +44,10 @@ host = "{host}"
 port = {port}
 client_id = {client_id}
 account = "{account}"
+
+[odds]
+# The Odds API key for the Sports lead-lag tab (sportsbook odds). Free key: https://the-odds-api.com (500 credits a month)
+api_key = "{odds_key}"
 
 [defaults]
 # What the app opens with
@@ -65,6 +73,7 @@ def render(values: dict) -> str:
     for k in ("port", "client_id"):                       # whole numbers in the file
         flat[k] = str(int(flat[k])) if str(flat[k]).strip().isdigit() else DEFAULTS["ib"][k]
     flat["enabled"] = str(flat["enabled"]).lower()
+    flat["odds_key"] = {**DEFAULTS["odds"], **values.get("odds", {})}["api_key"]
     return TEMPLATE.format(**{k: _escape(v) for k, v in flat.items()})
 
 
@@ -85,6 +94,7 @@ def load() -> dict:
         data["alpaca"]["api_key"] = os.environ.get("ALPACA_API_KEY", "")
     if not data["alpaca"]["secret_key"]:
         data["alpaca"]["secret_key"] = os.environ.get("ALPACA_SECRET_KEY", "")
+    data["odds"]["api_key"] = shared_odds_key() or data["odds"]["api_key"] or os.environ.get("ODDS_API_KEY", "")
     for key, env in (("host", "IB_HOST"), ("port", "IB_PORT"), ("client_id", "IB_CLIENT_ID"), ("account", "IB_ACCOUNT")):
         if os.environ.get(env) and data["ib"][key] in ("", DEFAULTS["ib"][key]):
             data["ib"][key] = os.environ[env]
@@ -100,11 +110,60 @@ def ib_connection(cfg: dict | None = None) -> dict:
             "client_id": num(ib["client_id"], DEFAULTS["ib"]["client_id"]), "account": str(ib["account"]).strip().upper()}
 
 
-def save(api_key: str, secret_key: str, feed: str, symbol: str, timeframe: str, ib: dict | None = None) -> Path:
+def save(api_key: str, secret_key: str, feed: str, symbol: str, timeframe: str, ib: dict | None = None,
+         odds_key: str | None = None) -> Path:
+    now = load()
     PATH.write_text(render({"alpaca": {"api_key": api_key, "secret_key": secret_key, "feed": feed},
-                            "ib": {k: str(v) for k, v in (ib or load()["ib"]).items()},
+                            "ib": {k: str(v) for k, v in (ib or now["ib"]).items()},
                             "defaults": {"symbol": symbol, "timeframe": timeframe},
-                            "storage": load()["storage"]}), encoding="utf-8")
+                            "storage": now["storage"],
+                            "odds": {"api_key": now["odds"]["api_key"] if odds_key is None else odds_key}}),
+                    encoding="utf-8")
+    return PATH
+
+
+def nfl_env() -> Path:
+    """NFL Lines Lab's .env, next to this app in the same repo."""
+    return PATH.parent.parent / "nfl_lines_lab" / ".env"
+
+
+def shared_odds_key() -> str:
+    """The Odds API key NFL Lines Lab keeps in its .env, or "" when there is none."""
+    try:
+        for line in nfl_env().read_text(encoding="utf-8-sig").splitlines():
+            k, sep, v = line.partition("=")
+            if sep and k.strip() == "ODDS_API_KEY":
+                return v.strip().strip("'\"")
+    except OSError:
+        pass
+    return ""
+
+
+def set_shared_odds_key(key: str) -> bool:
+    """Write the key into NFL Lines Lab's .env (only when that app is in the repo). True when written."""
+    env = nfl_env()
+    if not env.parent.is_dir():
+        return False
+    lines = env.read_text(encoding="utf-8-sig").splitlines() if env.exists() else []
+    out, done = [], False
+    for line in lines:
+        if line.partition("=")[0].strip() == "ODDS_API_KEY" and "=" in line:
+            out.append(f"ODDS_API_KEY={key}")
+            done = True
+        else:
+            out.append(line)
+    if not done:
+        out.append(f"ODDS_API_KEY={key}")
+    env.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return True
+
+
+def save_odds_key(key: str) -> Path:
+    """Change only the Odds API key (here and in NFL Lines Lab's .env); everything else stays as it is."""
+    set_shared_odds_key(key.strip())
+    now = load()
+    PATH.write_text(render({"alpaca": now["alpaca"], "ib": now["ib"], "defaults": now["defaults"],
+                            "storage": now["storage"], "odds": {"api_key": key.strip()}}), encoding="utf-8")
     return PATH
 
 

@@ -70,6 +70,7 @@ class Config:
     sound: bool = True
     desktop: bool = True
     label: str = ""                # for the banner: "Strategy on SPY, NVDA (5 Min) via Alpaca"
+    broker_exits: bool = True      # keep the global stop loss / take profit as real orders at the broker
 
     def size_for(self, price: float) -> int:
         return int(self.order_qty) if self.order_qty is not None else int(float(self.dollars) // max(float(price), 0.01))
@@ -332,6 +333,13 @@ class Engine:
                 continue
             st["seen_rejects"].add(oid)
             w = st["watch"].pop(oid, None) or {}
+            if w.get("exit"):
+                me = st["syms"].get(o.symbol) or {}
+                if me.get("exits"):
+                    me["exits"].update(ids=[], failed=True)
+                self.trade_error(cfg, tc, o.symbol, w["what"], f"{cfg.broker} rejected the stop loss / take profit "
+                                 f"order. The app watches these levels itself instead. Order id {oid}.")
+                continue
             side = getattr(o.side, "value", o.side)
             what = w.get("what") or f"{side} {float(o.qty or 0):g} {o.symbol} ({getattr(o.order_type, 'value', o.order_type)})"
             said = getattr(o, "reason", "")                        # Interactive Brokers says why; Alpaca does not
@@ -356,7 +364,8 @@ class Engine:
             me["close_tries"] = 0                   # nothing left to close: the next close starts counting afresh
         if int(np.sign(held)) == want:
             return ""
-        waiting = bk.open_orders(tc, sym, exclude=stop_id)
+        keep = set((me.get("exits") or {}).get("ids") or [])
+        waiting = [o for o in bk.open_orders(tc, sym, exclude=stop_id) if not alp.is_exit(o) and str(o.id) not in keep]
         if waiting:
             done = me.setdefault("cancelled", [])  # orders the app already cancelled (the broker may still list them)
             stale = [o for o in waiting if alp.is_ours(o) and str(o.id) not in done
@@ -392,6 +401,8 @@ class Engine:
             self.log(f"{sym}: the order size is less than one share at this price, so nothing was sent")
             return "order size under one share"
         what = "to close" if close else f"to open {'long' if want > 0 else 'short'}"
+        if close:                      # the broker holds the shares for open exit orders, so those go first
+            self.drop_exits(cfg, tc, sym, "the position is being closed")
         tries = me.get("close_tries", 0) if close else 0
         if tries:
             what += f" (try {tries + 1} of {MAX_CLOSE_TRIES})"
@@ -414,6 +425,92 @@ class Engine:
             self.log(f"{sym}: ORDER {side} {n:g} {what} → {getattr(o.status, 'value', o.status)}"
                      + ("" if session == "regular" else
                         " (market orders only work in regular hours: it waits for the 9:30 open)"))
+        return ""
+
+    # ------------------------------------------------------------------ stop loss / take profit at the broker
+    def drop_exits(self, cfg, tc, sym: str, why: str, wait: bool = True):
+        """Cancel the stop loss / take profit kept at the broker for one stock, including ones left from an earlier
+        run. wait=True waits (up to 3 s) until the broker has let go of the shares they held."""
+        me = self.state["syms"].get(sym) or {}
+        ex = me.pop("exits", None)
+        todo = set((ex or {}).get("ids") or [])
+        try:
+            todo |= {str(o.id) for o in cfg.bk.open_orders(tc, sym) if alp.is_exit(o)}
+        except Exception:
+            pass
+        for oid in todo:
+            cfg.bk.cancel_order(tc, oid)
+            self.state["watch"].pop(oid, None)
+        if todo and wait:
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                try:
+                    if not todo & {str(o.id) for o in cfg.bk.open_orders(tc, sym)}:
+                        break
+                except Exception:
+                    break
+                time.sleep(0.25)
+        if todo:
+            self.log(f"{sym}: cancelled its stop loss / take profit at {cfg.broker}: {why}")
+
+    def keep_exits(self, cfg, tc, dc, sym: str, held: float, avg, session: str, last: float) -> str:
+        """Keep the global stop loss / take profit as real orders at the broker, priced from the broker's average
+        price, and in line with the position. Outside regular hours (when stop orders do not trigger) and if the
+        broker refused them, the app checks the price itself at every check and closes the position when a level is
+        reached."""
+        me = self.state["syms"].get(sym)
+        s = cfg.settings
+        if me is None:
+            return ""
+        on = cfg.broker_exits and (s.global_stop_pct > 0 or s.global_target_pct > 0)
+        ex = me.get("exits")
+        if not on or held == 0 or not avg:
+            if ex:
+                self.drop_exits(cfg, tc, sym, "turned off" if not on else "no position", wait=False)
+            return ""
+        if me.get("desired") is not None and me["desired"] != int(np.sign(held)):
+            return ""                                                # the app is closing or reversing it anyway
+        d = 1 if held > 0 else -1
+        avg = float(avg)
+        stop = alp.tick(avg * (1 - d * s.global_stop_pct / 100)) if s.global_stop_pct > 0 else None
+        tgt = alp.tick(avg * (1 + d * s.global_target_pct / 100)) if s.global_target_pct > 0 else None
+        if session != "regular" or (ex and ex.get("failed")):
+            px = float(last)
+            try:
+                bid, ask = cfg.bk.latest_quote(dc, sym, cfg.quote_feed, session)
+                if bid and ask and ask >= bid:
+                    px = (float(bid) + float(ask)) / 2
+            except Exception:
+                pass
+            hit = (f"stop loss {stop:g}" if stop is not None and (px - stop) * d <= 0 else
+                   f"take profit {tgt:g}" if tgt is not None and (px - tgt) * d >= 0 else "")
+            if hit:
+                self.drop_exits(cfg, tc, sym, f"{hit} reached")
+                me["desired"] = 0
+                self.log(f"{sym}: {hit} reached at {px:.2f} ({session}): closing now")
+                return self.reconcile(cfg, tc, dc, sym, 0, 0, held, me.get("stop_order_id"), session,
+                                      px) or f"{hit} reached: closing"
+        n = abs(held)
+        same = ex and ex["qty"] == n and ex["stop"] == stop and ex["target"] == tgt
+        if same:
+            return "stop loss / take profit watched by the app" if ex.get("failed") else ""
+        self.drop_exits(cfg, tc, sym, "new levels" if ex else "clearing old ones")
+        side = "sell" if held > 0 else "buy"
+        what = (f"{side} {n:g} {sym} exits at {cfg.broker}: " + " / ".join(
+            x for x in (f"stop loss {stop:g}" if stop is not None else "",
+                        f"take profit {tgt:g}" if tgt is not None else "") if x))
+        try:
+            o = self.send(cfg, what, lambda: cfg.bk.submit_exits(tc, sym, n, side, stop, tgt))
+        except alp.OrderFailed as e:
+            me["exits"] = {"ids": [], "qty": n, "stop": stop, "target": tgt, "failed": True}
+            self.trade_error(cfg, tc, sym, e.what, f"{e.reason} The app watches these levels itself instead and "
+                                                   "closes the position when one is reached.")
+            return "stop loss / take profit watched by the app"
+        ids = [str(o.id)] + [str(leg.id) for leg in (getattr(o, "legs", None) or [])]
+        for oid in ids:
+            self.state["watch"][oid] = {"what": what, "status": "new", "close": False, "exit": True}
+        me["exits"] = {"ids": ids, "qty": n, "stop": stop, "target": tgt}
+        self.log(f"{sym}: {what} (kept at {cfg.broker} until filled or cancelled)")
         return ""
 
     def step(self, cfg, tc, dc, s, bars, r_live, held, session) -> str:
@@ -442,6 +539,13 @@ class Engine:
         first = me["last_bar"] is None
         note = ""
         bk = cfg.bk
+        if me.get("exits") and held == 0:
+            ex = me["exits"]
+            self.drop_exits(cfg, tc, s, "the position is closed", wait=False)
+            me["desired"], me["close_tries"] = 0, 0
+            self.log(f"{s}: the position was closed at {cfg.broker} (stop loss {ex['stop']} / take profit "
+                     f"{ex['target']}, or by hand): following {cfg.broker}, waiting for the next signal")
+            note = "closed by its stop loss / take profit"
         try:
             if changed and cfg.place and me.get("stop_order_id"):
                 bk.cancel_order(tc, me["stop_order_id"])          # it was made with the old settings
@@ -465,7 +569,7 @@ class Engine:
             # While new settings wait for the bar to close, only closing is allowed.
             if cfg.place and me["desired"] is not None and not (changed and held == 0):
                 note = self.reconcile(cfg, tc, dc, s, me["desired"], qty, held, me.get("stop_order_id"), session,
-                                      float(bars.close.iloc[-1]))
+                                      float(bars.close.iloc[-1])) or note
         finally:                             # the bar counts as handled even if an order failed, so it is not retried
             me["last_bar"] = last_bar
             if not changed:                                  # waiting settings must not count as a signal
@@ -500,6 +604,7 @@ class Engine:
             for s in positions:
                 me = st["syms"].setdefault(s, {})
                 me.update(close_tries=0, gave_up=False, desired=0, stop_order_id=None)
+                me.pop("exits", None)                       # cancelled with every other open order
             st["flatten"] = sorted(positions)
             st["watch"].clear()
             self.log(f"CLOSE ALL: cancelled every open order; closing {len(positions)} position(s): "
@@ -571,6 +676,7 @@ class Engine:
             with ThreadPoolExecutor(max_workers=max(1, min(8, len(cfg.stocks)))) as pool:
                 jobs = {s: pool.submit(self.fetch, cfg, dc, s) for s in cfg.stocks}
             live_settings = replace(cfg.settings, eod_flat=False)
+            details = {r["Stock"]: r for r in st.get("position_details") or []}       # the broker's average prices
             rows, problems, waiting = [], [], False
             for s in cfg.stocks:
                 held = float(positions.get(s, 0.0))
@@ -592,6 +698,10 @@ class Engine:
                 if active:
                     try:
                         row["Note"] = self.step(cfg, tc, dc, s, bars, r_live, held, session)
+                        if cfg.place:
+                            avg = (details.get(s) or {}).get("Avg price")
+                            row["Note"] = self.keep_exits(cfg, tc, dc, s, held, avg, session,
+                                                          float(bars.close.iloc[-1])) or row["Note"]
                     except Exception as e:
                         what, reason = (e.what, e.reason) if isinstance(e, alp.OrderFailed) else \
                             ("checking orders and positions", alp.error_text(e))

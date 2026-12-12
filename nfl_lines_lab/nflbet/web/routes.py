@@ -1,0 +1,534 @@
+import json
+import threading
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from flask import Blueprint, abort, flash, jsonify, redirect, render_template, request, url_for
+
+from .. import db
+from ..config import Config
+from ..model.distribution import payout
+from ..services import refresh
+from ..teams import TEAMS, name
+
+bp = Blueprint("main", __name__)
+ET = ZoneInfo("America/New_York")
+POST_WEEKS = {1: "Wild Card", 2: "Divisional", 3: "Conference Champ.", 4: "Pro Bowl", 5: "Super Bowl"}
+
+
+# ------------------------------------------------------------------ filters
+def register_filters(app):
+    from .security import init_security
+    init_security(app)
+
+    def missing(x):
+        return not isinstance(x, (int, float))
+
+    @app.template_filter("spread")
+    def f_spread(x):
+        if missing(x):
+            return "–"
+        return "PK" if x == 0 else f"{x:+g}"
+
+    @app.template_filter("odds")
+    def f_odds(x):
+        if missing(x):
+            return "–"
+        return f"{int(x):+d}"
+
+    @app.template_filter("pct")
+    def f_pct(x, digits=0):
+        return "–" if missing(x) else f"{x * 100:.{digits}f}%"
+
+    @app.template_filter("num")
+    def f_num(x, digits=1):
+        return "–" if missing(x) else f"{x:.{digits}f}"
+
+    @app.template_filter("signed")
+    def f_signed(x, digits=1):
+        return "–" if missing(x) else f"{x:+.{digits}f}"
+
+    @app.template_filter("et")
+    def f_et(iso, fmt="%a %b %-d, %-I:%M %p ET"):
+        if not iso:
+            return ""
+        dt = datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(ET)
+        return dt.strftime(fmt.replace("%-", "%#") if _windows() else fmt)
+
+    @app.template_filter("teamname")
+    def f_teamname(abbr):
+        return name(abbr)
+
+    @app.context_processor
+    def inject():
+        return {"current_week": db.get_meta("current_week") or {}, "week_label": week_label,
+                "last_refresh": db.get_meta("last_refresh"), "refresh_running": db.get_meta("refresh_running"),
+                "has_key": bool(Config.ODDS_API_KEY)}
+
+
+def _windows():
+    import os
+    return os.name == "nt"
+
+
+def week_label(season_type, week):
+    if season_type == 3:
+        return POST_WEEKS.get(week, f"Postseason {week}")
+    if season_type == 1:
+        return f"Preseason {week}"
+    return f"Week {week}"
+
+
+# ------------------------------------------------------------------ helpers
+def latest(table, gid, source=None):
+    if source:
+        return db.query_one(f"SELECT * FROM {table} WHERE game_id=? AND source=? ORDER BY fetched_at DESC LIMIT 1",
+                            (gid, source))
+    return db.query_one(f"SELECT * FROM {table} WHERE game_id=? ORDER BY fetched_at DESC LIMIT 1", (gid,))
+
+
+def game_card(g):
+    gid = g["id"]
+    cons = latest("consensus", gid, "odds_api") or latest("consensus", gid) or {}
+    info = db.query_one("SELECT * FROM espn_info WHERE game_id=?", (gid,)) or {}
+    first = db.query_one("SELECT * FROM consensus WHERE game_id=? ORDER BY fetched_at LIMIT 1", (gid,)) or {}
+    pred = db.query_one("SELECT * FROM predictions WHERE game_id=?", (gid,))
+    k = latest("kalshi", gid) or {}
+    pm = latest("polymarket", gid) or {}
+    w = db.query_one("SELECT * FROM weather WHERE game_id=?", (gid,))
+    inj_out = db.query("SELECT team, player, position, status FROM injuries WHERE game_id=? AND "
+                       "(lower(status) LIKE '%out%' OR lower(status) LIKE '%doubtful%' OR lower(status) LIKE "
+                       "'%reserve%')", (gid,))
+    n_exp = db.query_one("SELECT COUNT(*) AS n FROM expert_picks WHERE game_id=?", (gid,))["n"]
+    open_spread = info.get("open_home_spread") if info.get("open_home_spread") is not None else first.get("home_spread")
+    open_total = info.get("open_total") if info.get("open_total") is not None else first.get("total")
+    return {**g, "cons": cons, "info": info, "pred": pred, "kalshi": k, "poly": pm, "weather": w, "inj_out": inj_out,
+            "n_experts": n_exp, "open_spread": open_spread, "open_total": open_total,
+            "qb_out": [i for i in inj_out if (i["position"] or "") == "QB"]}
+
+
+def available_weeks():
+    return db.query("SELECT DISTINCT season, season_type, week FROM games WHERE week IS NOT NULL "
+                    "ORDER BY season DESC, season_type DESC, week DESC")
+
+
+# ------------------------------------------------------------------ pages
+@bp.route("/")
+def index():
+    cw = db.get_meta("current_week") or {}
+    season = request.args.get("season", type=int) or cw.get("season")
+    stype = request.args.get("type", type=int) or cw.get("season_type")
+    week = request.args.get("week", type=int) or cw.get("week")
+    games = db.query("SELECT * FROM games WHERE season=? AND season_type=? AND week=? ORDER BY kickoff, id",
+                     (season, stype, week)) if season else []
+    cards = [game_card(g) for g in games]
+    bets = []
+    for c in cards:
+        p = c["pred"]
+        if not p or c["status"] != "pre":
+            continue
+        for key, label in (("ats", "Spread"), ("total", "Total"), ("ml", "Moneyline")):
+            ev = p.get(f"{key}_ev")
+            if ev is not None:
+                bets.append({"card": c, "type": label, "pick": p[f"{key}_pick"], "ev": ev,
+                             "point": p.get(f"{key}_point"), "price": p[f"{key}_price"], "book": p[f"{key}_book"]})
+    bets.sort(key=lambda b: -b["ev"])
+    return render_template("index.html", cards=cards, bets=bets, season=season, stype=stype, week=week,
+                           weeks=available_weeks())
+
+
+@bp.route("/game/<gid>")
+def game(gid):
+    g = db.query_one("SELECT * FROM games WHERE id=?", (gid,))
+    if not g:
+        abort(404)
+    card = game_card(g)
+    pred = card["pred"]
+    factors = json.loads(pred["factors"]) if pred and pred["factors"] else []
+    detail = json.loads(pred["detail"]) if pred and pred.get("detail") else {}
+    offers = detail.get("offers") or []
+    books = {}
+    for o in offers:
+        books.setdefault(o["book"], {})[(o["market"], o["side"])] = o
+    best_ev = {}
+    for o in offers:
+        k = (o["market"], o["side"])
+        if k not in best_ev or o["ev"] > best_ev[k]:
+            best_ev[k] = o["ev"]
+    return render_template(
+        "game.html", g=card, pred=pred, factors=factors, detail=detail, books=books, best_ev=best_ev,
+        injuries=db.query("SELECT * FROM injuries WHERE game_id=? ORDER BY team, status, position", (gid,)),
+        experts=db.query("SELECT * FROM expert_picks WHERE game_id=? ORDER BY source, expert", (gid,)),
+        teams=TEAMS)
+
+
+@bp.route("/api/game/<gid>/series")
+def game_series(gid):
+    cons = db.query("SELECT fetched_at, source, home_spread, total, home_prob FROM consensus WHERE game_id=? "
+                    "ORDER BY fetched_at", (gid,))
+    k = db.query("SELECT fetched_at, home_prob FROM kalshi WHERE game_id=? ORDER BY fetched_at", (gid,))
+    ph = db.query("SELECT ts, home_prob, fair_home_spread FROM prediction_history WHERE game_id=? ORDER BY ts", (gid,))
+    info = db.query_one("SELECT open_home_spread, open_total FROM espn_info WHERE game_id=?", (gid,)) or {}
+
+    def pts(rows, x, y):
+        return [{"x": r[x], "y": r[y]} for r in rows if r[y] is not None]
+
+    oa = [r for r in cons if r["source"] == "odds_api"]
+    es = [r for r in cons if r["source"] == "espn"]
+    return jsonify({
+        "spread": {"Sportsbook consensus": pts(oa, "fetched_at", "home_spread"),
+                   "DraftKings (ESPN)": pts(es, "fetched_at", "home_spread"),
+                   "Model fair line": pts(ph, "ts", "fair_home_spread")},
+        "prob": {"Sportsbooks (de-vigged)": pts(oa or es, "fetched_at", "home_prob"),
+                 "Kalshi": pts(k, "fetched_at", "home_prob"),
+                 "Model": pts(ph, "ts", "home_prob")},
+        "total": {"Market total": pts(oa or es, "fetched_at", "total")},
+        "open": info,
+    })
+
+
+@bp.route("/history")
+def history():
+    include_backfill = request.args.get("backfill", "1") == "1"
+    rows = db.query(f"""
+        SELECT p.*, g.season, g.season_type, g.week, g.kickoff, g.home, g.away, g.home_score, g.away_score
+        FROM predictions p JOIN games g ON g.id=p.game_id
+        WHERE g.status='post' AND p.su_result IS NOT NULL {'' if include_backfill else 'AND p.backfill=0'}
+        ORDER BY g.season DESC, g.season_type DESC, g.week DESC, g.kickoff""")
+    weeks, order = {}, []
+    for r in rows:
+        key = (r["season"], r["season_type"], r["week"])
+        if key not in weeks:
+            weeks[key] = {"season": key[0], "season_type": key[1], "week": key[2], "games": [], "backfill": True}
+            order.append(key)
+        weeks[key]["games"].append(r)
+        if not r["backfill"]:
+            weeks[key]["backfill"] = False
+
+    def summarize(games):
+        s = {"su": [0, 0, 0], "ats": [0, 0, 0], "tot": [0, 0, 0], "ats_u": 0.0, "tot_u": 0.0, "ml_u": 0.0,
+             "ml_n": 0, "n": len(games)}
+        for r in games:
+            for key, res in (("su", r["su_result"]), ("ats", r["ats_result"]), ("tot", r["total_result"])):
+                if res:
+                    s[key]["WLP".index(res)] += 1
+            s["ats_u"] += r["ats_units"] or 0
+            s["tot_u"] += r["total_units"] or 0
+            if r["ml_units"] is not None:
+                s["ml_u"] += r["ml_units"]
+                s["ml_n"] += 1
+        # closing-line value: live picks only (backfilled picks were made AT the close, so CLV is 0 by design)
+        clvs = [r[k] for r in games if not r["backfill"] for k in ("ats_clv", "total_clv") if r.get(k) is not None]
+        s["clv_n"] = len(clvs)
+        s["clv_avg"] = sum(clvs) / len(clvs) if clvs else None
+        s["clv_pos"] = sum(1 for c in clvs if c > 0) / len(clvs) if clvs else None
+        bets = sum(s["ats"]) + sum(s["tot"]) + s["ml_n"]
+        s["bets"] = bets
+        s["units"] = s["ats_u"] + s["tot_u"] + s["ml_u"]
+        s["roi"] = s["units"] / bets if bets else None
+        return s
+
+    week_list = [{**weeks[k], "summary": summarize(weeks[k]["games"])} for k in order]
+    return render_template("history.html", weeks=week_list, total=summarize(rows), include_backfill=include_backfill)
+
+
+@bp.route("/sources")
+def sources():
+    usage = db.get_meta("odds_api_usage") or {}
+    return render_template("sources.html", status=db.query("SELECT * FROM source_status ORDER BY source"),
+                           usage=usage, articles=db.get_meta("expert_articles") or [], cfg=Config,
+                           key_tail=Config.ODDS_API_KEY[-4:] if Config.ODDS_API_KEY else None)
+
+
+# ------------------------------------------------------------------ actions
+@bp.post("/refresh")
+def do_refresh():
+    force_odds = request.form.get("odds") == "1"
+    force_exp = request.form.get("experts") == "1"
+    threading.Thread(target=refresh.refresh_all, kwargs={"force_odds": force_odds, "force_experts": force_exp},
+                     daemon=True).start()
+    flash("Refresh started - reload in a minute." + (" (includes an Odds API pull)" if force_odds else ""))
+    return redirect(request.referrer or url_for("main.index"))
+
+
+# ------------------------------------------------------------------ settings
+KEY_DIR = Path.home() / ".nflbet"   # private keys live outside the project (never committed)
+ENVS = {"live": "LIVE", "demo": "DEMO"}
+
+
+def _kalshi_status(env):
+    tag = ENVS[env]
+    key_id = getattr(Config, f"KALSHI_{tag}_KEY_ID", "")
+    path = getattr(Config, f"KALSHI_{tag}_PRIVATE_KEY_PATH", "")
+    return {"env": env, "key_id": key_id, "key_id_masked": (key_id[:4] + "…" + key_id[-4:]) if len(key_id) > 8 else key_id,
+            "path": path, "pem_ok": bool(path) and Path(path).exists()}
+
+
+@bp.route("/settings")
+def settings():
+    from flask import current_app
+    trading = current_app.config.get("TRADING_ENABLED")
+    mode = None
+    if trading:
+        from ..trading.engine import ENGINE
+        mode = ENGINE.settings()
+    return render_template("settings.html", odds_tail=Config.ODDS_API_KEY[-4:] if Config.ODDS_API_KEY else None,
+                           usage=db.get_meta("odds_api_usage") or {}, kalshi=[_kalshi_status(e) for e in ENVS],
+                           trading=trading, tmode=mode, allow_live=Config.KALSHI_ALLOW_LIVE, cfg=Config,
+                           key_dir=str(KEY_DIR))
+
+
+# ------------------------------------------------------------------ tuning (model + strategies)
+def _after_tuning_change(refit):
+    """Re-run predictions (and a trading scan) in the background so the new numbers show up."""
+    from flask import current_app
+    trading = current_app.config.get("TRADING_ENABLED")
+
+    def work():
+        from ..services import context
+        try:
+            if refit:
+                context._cache.update(key=None, ctx=None)
+            refresh.recompute_consensus()
+            refresh.run_predictions()
+            if trading:
+                from ..trading.engine import ENGINE
+                ENGINE.scan()
+        except Exception:  # noqa: BLE001
+            import logging
+            logging.getLogger("nflbet").exception("re-predict after tuning change failed")
+    threading.Thread(target=work, daemon=True).start()
+
+
+@bp.app_context_processor
+def _setting_help():
+    from markupsafe import Markup, escape
+    from . import settings_help
+
+    def help_q(scope, key):
+        """Small '?' after a setting label: hover for the tooltip, click for the detailed explanation."""
+        url = url_for("main.help_page") + "#" + settings_help.anchor(scope, key)
+        return Markup(f'<a class="help-q" href="{url}" target="_blank" rel="noopener" '
+                      f'title="{escape(settings_help.tip(scope, key))} (click for details)">?</a>')
+    return {"setting_tip": settings_help.tip, "help_q": help_q}
+
+
+@bp.route("/help/settings")
+def help_page():
+    from . import settings_help
+    return render_template("help.html", sections=settings_help.sections())
+
+
+@bp.route("/tuning")
+def tuning_page():
+    from flask import current_app
+    from ..model import tuning
+    from ..trading import strategies
+    trading = current_app.config.get("TRADING_ENABLED")
+    strat, stats, mode = None, {}, None
+    if trading:
+        from ..trading.engine import ENGINE
+        strategies.migrate_from_limits(ENGINE.settings())
+        strat = strategies.view()
+        mode = ENGINE.settings()["mode"]
+        stats = ENGINE.strategy_stats(mode)
+    return render_template("tuning.html", groups=tuning.grouped(), trading=trading, strategies=strat,
+                           stats=stats, mode=mode, overlays=strategies.OVERLAYS,
+                           calib=db.get_meta("calibration_fit"), calib_status=db.get_meta("calibration_status") or {})
+
+
+@bp.post("/tuning/calibration/run")
+def run_calibration():
+    from flask import current_app
+    if not current_app.config.get("TRADING_ENABLED"):
+        abort(404)
+    from ..trading import calibration
+    calibration.start_background()
+    flash("Calibration study started. The first run downloads every settled Kalshi NFL contract and takes about "
+          "10-20 minutes; later runs only fetch new games. This page shows progress.")
+    return redirect(url_for("main.tuning_page") + "#calibration")
+
+
+@bp.route("/api/calibration")
+def calibration_api():
+    return jsonify({"status": db.get_meta("calibration_status") or {}, "fit": db.get_meta("calibration_fit")})
+
+
+@bp.post("/tuning/model")
+def save_tuning():
+    from ..model import tuning
+    try:
+        _, refit = tuning.save(request.form)
+    except ValueError as e:
+        flash(f"Not saved: {e}")
+        return redirect(url_for("main.tuning_page"))
+    _after_tuning_change(bool(refit))
+    flash("Model tuning saved. Predictions are being recalculated" +
+          (" (distributions/Elo are being rebuilt, about 30 s)." if refit else "."))
+    return redirect(url_for("main.tuning_page") + "#model")
+
+
+@bp.post("/tuning/model/reset")
+def reset_tuning():
+    from ..model import tuning
+    tuning.reset()
+    _after_tuning_change(True)
+    flash("Model tuning reset to defaults.")
+    return redirect(url_for("main.tuning_page") + "#model")
+
+
+@bp.post("/tuning/strategy/<sid>")
+def save_strategy(sid):
+    from flask import current_app
+    if not current_app.config.get("TRADING_ENABLED"):
+        abort(404)
+    from ..trading import strategies
+    try:
+        if request.form.get("reset"):
+            strategies.reset(sid)
+            flash(f"{strategies.STRATEGIES[sid]['name']}: reset to defaults.")
+        else:
+            cur = strategies.save(sid, request.form)
+            flash(f"{strategies.STRATEGIES[sid]['name']}: saved ({'ON' if cur['enabled'] else 'OFF'}).")
+    except (ValueError, KeyError) as e:
+        flash(f"Not saved: {e}")
+    _after_tuning_change(False)
+    return redirect(url_for("main.tuning_page") + f"#s-{sid}")
+
+
+@bp.post("/settings/odds-key")
+def set_key():
+    key = request.form.get("key", "").strip()
+    if key:
+        Config.set_odds_key(key)
+        flash("Odds API key saved to .env.")
+    for name in ("ODDS_API_REGIONS", "ODDS_API_INTERVAL_MINUTES"):
+        v = request.form.get(name, "").strip()
+        if v:
+            if name.endswith("MINUTES"):
+                v = str(max(30, int(v)))
+            Config.set_env(name, v if name == "ODDS_API_REGIONS" else int(v))
+    return redirect(request.referrer or url_for("main.settings"))
+
+
+def _drop_client(env):
+    try:
+        from ..trading.engine import ENGINE
+        ENGINE._client.pop(env, None)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+@bp.post("/settings/kalshi/<env>")
+def set_kalshi(env):
+    from cryptography.hazmat.primitives import serialization
+    if env not in ENVS:
+        abort(404)
+    tag = ENVS[env]
+    key_id = request.form.get("key_id", "").strip()
+    pem = request.form.get("pem_text", "").strip().encode()
+    f = request.files.get("pem_file")
+    if f and f.filename:
+        pem = f.read().strip()
+    if pem:
+        try:
+            serialization.load_pem_private_key(pem, password=None)
+        except Exception as e:  # noqa: BLE001
+            flash(f"Private key not saved: it isn't a valid unencrypted PEM private key ({type(e).__name__}).")
+            return redirect(url_for("main.settings"))
+        KEY_DIR.mkdir(exist_ok=True)
+        path = KEY_DIR / f"kalshi_{env}.pem"
+        path.write_bytes(pem + b"\n")
+        Config.set_env(f"KALSHI_{tag}_PRIVATE_KEY_PATH", str(path))
+    if key_id:
+        Config.set_env(f"KALSHI_{tag}_KEY_ID", key_id)
+    _drop_client(env)
+    flash(f"Kalshi {env} credentials saved." if (pem or key_id) else "Nothing to save.")
+    return redirect(url_for("main.settings"))
+
+
+@bp.post("/settings/kalshi/<env>/test")
+def test_kalshi(env):
+    from ..trading.client import KalshiClient
+    if env not in ENVS:
+        abort(404)
+    st = _kalshi_status(env)
+    try:
+        bal = KalshiClient(env, st["key_id"], st["path"]).balance()
+        cash = bal.get("balance_dollars") or (bal.get("balance", 0) / 100)
+        flash(f"Kalshi {env}: connected. Available balance ${float(cash):,.2f}.")
+    except Exception as e:  # noqa: BLE001
+        flash(f"Kalshi {env}: connection failed - {e}")
+    return redirect(url_for("main.settings"))
+
+
+@bp.post("/settings/kalshi/<env>/clear")
+def clear_kalshi(env):
+    if env not in ENVS:
+        abort(404)
+    tag = ENVS[env]
+    path = getattr(Config, f"KALSHI_{tag}_PRIVATE_KEY_PATH", "")
+    if path and Path(path).exists() and Path(path).parent == KEY_DIR:
+        Path(path).unlink()
+    Config.set_env(f"KALSHI_{tag}_KEY_ID", "")
+    Config.set_env(f"KALSHI_{tag}_PRIVATE_KEY_PATH", "")
+    if env == "live":
+        Config.set_env("KALSHI_ALLOW_LIVE", False)
+    _drop_client(env)
+    flash(f"Kalshi {env} credentials removed.")
+    return redirect(url_for("main.settings"))
+
+
+@bp.post("/settings/mode")
+def set_trading_mode():
+    from flask import current_app
+    if not current_app.config.get("TRADING_ENABLED"):
+        flash("Trading mode can only be changed in the trading version (run_trading.bat).")
+        return redirect(url_for("main.settings"))
+    from ..trading.engine import ENGINE
+    mode = request.form.get("mode", "paper")
+    confirm = request.form.get("confirm", "")
+    try:
+        if mode == "live":
+            if confirm.strip() != "LIVE":
+                raise ValueError("type LIVE to confirm real-money trading")
+            Config.set_env("KALSHI_ALLOW_LIVE", True)
+        ENGINE.set_mode(mode, confirm)
+        if mode != "live":
+            Config.set_env("KALSHI_ALLOW_LIVE", False)
+        flash(f"Trading mode: {mode.upper()}. Auto-trading is OFF until you turn it on in Live trading.")
+    except Exception as e:  # noqa: BLE001
+        if mode == "live":
+            Config.set_env("KALSHI_ALLOW_LIVE", False)
+        flash(f"Mode not changed: {e}")
+    return redirect(url_for("main.settings"))
+
+
+@bp.post("/game/<gid>/expert")
+def add_expert(gid):
+    g = db.query_one("SELECT * FROM games WHERE id=?", (gid,))
+    team = request.form.get("pick_team")
+    if not g or team not in (g["home"], g["away"]):
+        abort(400)
+    line = request.form.get("line", type=float)
+    db.execute("""INSERT INTO expert_picks(game_id, source, expert, pick_team, pick_type, line, manual, fetched_at)
+                  VALUES(?,?,?,?,?,?,1,?) ON CONFLICT(game_id, source, expert, pick_type) DO UPDATE SET
+                  pick_team=excluded.pick_team, line=excluded.line, manual=1, fetched_at=excluded.fetched_at""",
+               (gid, request.form.get("source") or "Manual", request.form.get("expert") or "Me", team,
+                "ats" if line is not None else "su", line, db.utcnow()))
+    threading.Thread(target=refresh._step, args=("Predictions", refresh.run_predictions), daemon=True).start()
+    flash("Pick added; prediction updating.")
+    return redirect(url_for("main.game", gid=gid))
+
+
+@bp.post("/expert/<int:pid>/delete")
+def del_expert(pid):
+    row = db.query_one("SELECT game_id FROM expert_picks WHERE id=?", (pid,))
+    db.execute("DELETE FROM expert_picks WHERE id=?", (pid,))
+    return redirect(url_for("main.game", gid=row["game_id"]) if row else url_for("main.index"))
+
+
+@bp.app_template_global()
+def phi(price):
+    return payout(price)

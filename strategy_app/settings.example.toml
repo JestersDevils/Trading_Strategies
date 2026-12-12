@@ -19,6 +19,10 @@ port = 7497
 client_id = 27
 account = ""
 
+[odds]
+# The Odds API key for the Sports lead-lag tab (sportsbook odds). Free key: https://the-odds-api.com (500 credits a month)
+api_key = ""
+
 [defaults]
 # What the app opens with
 symbol = "SPY"

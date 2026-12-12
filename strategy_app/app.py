@@ -28,6 +28,7 @@ import ibkr                                               # noqa: E402
 import live_engine                                        # noqa: E402
 import notify                                             # noqa: E402
 import profiles                                           # noqa: E402
+import sports_page                                        # noqa: E402
 import store                                              # noqa: E402
 import settings as app_settings                           # noqa: E402
 from charts import build_figure                           # noqa: E402
@@ -346,6 +347,7 @@ def save_session_to_settings():
 app_settings.ensure_file()
 load_settings_into_session()
 
+NFL_LAB_URL = "http://127.0.0.1:5001/trading"      # nfl_lines_lab/, started by run_app.bat
 MARKET_KEYS = ["symbol", "tf", "source", "feed", "rth", "overnight", "end"] + [f"start::{t}" for t in alp.TIMEFRAMES]
 picks = profiles.Profile(ss, "picks")                        # which strategy is open
 prof = profiles.Profile(ss, "strategy", carry=MARKET_KEYS)   # that strategy's own settings
@@ -355,14 +357,16 @@ picks.prep("settings_on_live", False)
 with st.sidebar:
     st.title("📈 Strategy Lab")
     sidebar_badge()
+    st.link_button("🏈 NFL Lines Lab (Kalshi trading)", NFL_LAB_URL, width="stretch",
+                   help="The NFL odds and Kalshi trading app. run_app.bat starts it together with this app.")
     on_live = st.toggle("Settings on the Live page", key="settings_on_live",
                         help="On: every setting moves from this sidebar to the '⚙️ All settings' page inside the "
                              "Live paper tab. Off: they are here in the sidebar.")
 WHERE = "the ⚙️ All settings page of the Live paper tab" if on_live else "the sidebar"
 
 live_banner_box = st.container(key="live_status_bar")      # pinned to the top while you scroll
-tab_bt, tab_replay, tab_live, tab_train, tab_data = st.tabs(
-    ["📊 Backtest", "⏯️ Replay", "🔴 Live paper", "🧠 Train", "🗂️ Data"])
+tab_bt, tab_replay, tab_live, tab_train, tab_data, tab_sports = st.tabs(
+    ["📊 Backtest", "⏯️ Replay", "🔴 Live paper", "🧠 Train", "🗂️ Data", "🏈 Sports lead-lag"])
 if on_live:
     with tab_live:
         live_main, live_settings_page = st.tabs(["🔴 Live trading", "⚙️ All settings"])
@@ -944,6 +948,20 @@ with live_main:
             if anytime:
                 st.caption("Outside regular hours prices move more and fewer shares trade, so orders may fill at "
                            "worse prices or only in part. Stop-entry orders only work in regular hours.")
+            prof.prep("live_broker_exits", True)
+            gl = [f"stop loss {settings.global_stop_pct:g}%" if settings.global_stop_pct > 0 else "",
+                  f"take profit {settings.global_target_pct:g}%" if settings.global_target_pct > 0 else ""]
+            broker_exits = st.toggle(f"Keep the stop loss / take profit as real orders at {BROKER}",
+                                     key="live_broker_exits", disabled=not any(gl),
+                                     help="When a position opens, the global stop loss and take profit (sidebar) are "
+                                          f"placed at {BROKER} as real orders, priced from your average price, so they "
+                                          "fill as soon as the price gets there instead of when a bar closes. When one "
+                                          "fills the other is cancelled. They are cancelled before the strategy closes "
+                                          "the position itself. Stop orders only trigger in regular hours, so outside "
+                                          "them the app checks the price at every check and closes the position.")
+            st.caption(("Global exits: " + " / ".join(x for x in gl if x) + (f", kept at {BROKER}." if broker_exits
+                        else ", checked by the app when each bar closes.")) if any(gl) else
+                       "Global stop loss / take profit are off (sidebar).")
             n1, n2, n3 = st.columns([1, 1, 1])
             prof.prep("live_sound", True)
             prof.prep("live_desktop", True)
@@ -1016,7 +1034,7 @@ with live_main:
             refresh=float(refresh), quote_feed=ss.feed, bar_feed=ibkr.FEED if source == IB else ss.feed,
             order_qty=order_qty, dollars=dollars, sync=bool(sync), place=bool(place), anytime=bool(anytime),
             cushion=float(cushion), reprice=float(reprice), sound=bool(sound), desktop=bool(desktop),
-            label=f"{strat_name} on {short_list(trade_syms)} ({tf}) via {BROKER}")
+            broker_exits=bool(broker_exits), label=f"{strat_name} on {short_list(trade_syms)} ({tf}) via {BROKER}")
 
         b1, b2, _ = st.columns([1, 1, 4])
         running = eng.state["running"]
@@ -1353,5 +1371,8 @@ with tab_data:
         except Exception as e:                               # folder missing, locked or not writable
             st.warning("The stored files are not available, so the app downloads from Alpaca each time. "
                        f"{str(e).strip().splitlines()[0][:200]}")
+
+with tab_sports:
+    sports_page.render()
 
 prof.flush()

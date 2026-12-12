@@ -16,13 +16,14 @@ from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest, StockLatestQuoteRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.client import TradingClient
-from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
+from alpaca.trading.enums import OrderClass, OrderSide, QueryOrderStatus, TimeInForce
 from alpaca.trading.requests import (GetCalendarRequest, GetOrdersRequest, LimitOrderRequest, MarketOrderRequest,
-                                     StopOrderRequest)
+                                     StopLossRequest, StopOrderRequest, TakeProfitRequest)
 
 NY = "America/New_York"
 NIGHT_FEED = "boats"          # Blue Ocean ATS: the overnight session, 8 pm - 4 am ET
 ORDER_TAG = "slab-"           # client order ids of orders this app sends
+EXIT_TAG = ORDER_TAG + "x-"   # ... and of the stop loss / take profit it keeps at the broker for an open position
 SESSIONS = {"overnight": "Overnight (8 pm - 4 am ET)", "pre-market": "Pre-market (4 - 9:30 am ET)",
             "regular": "Regular hours (9:30 am - 4 pm ET)", "after-hours": "After-hours (4 - 8 pm ET)",
             "closed": "Closed (weekend or holiday)"}
@@ -300,6 +301,35 @@ def submit_stop(tc: TradingClient, symbol: str, qty: float, side: str, stop_pric
                              time_in_force=TimeInForce.DAY, stop_price=stop_price,
                              client_order_id=ORDER_TAG + uuid.uuid4().hex[:20])
     return tc.submit_order(order)
+
+
+def tick(px: float) -> float:
+    """A price Alpaca accepts: whole cents from $1 up, 4 decimals below."""
+    return round(float(px), 2) if px >= 1 else round(float(px), 4)
+
+
+def submit_exits(tc: TradingClient, symbol: str, qty: float, side: str, stop: float | None = None,
+                 target: float | None = None):
+    """Stop loss and/or take profit for an open position, kept at Alpaca until cancelled (GTC). Both: one OCO order
+    (a take-profit limit and a stop; when one fills Alpaca cancels the other). The order's `legs` hold the second
+    part. Alpaca's stop orders only trigger in regular hours."""
+    s = OrderSide.BUY if side == "buy" else OrderSide.SELL
+    cid = EXIT_TAG + uuid.uuid4().hex[:18]
+    if stop and target:
+        req = LimitOrderRequest(symbol=symbol.upper(), qty=qty, side=s, time_in_force=TimeInForce.GTC,
+                                order_class=OrderClass.OCO, take_profit=TakeProfitRequest(limit_price=tick(target)),
+                                stop_loss=StopLossRequest(stop_price=tick(stop)), client_order_id=cid)
+    elif stop:
+        req = StopOrderRequest(symbol=symbol.upper(), qty=qty, side=s, time_in_force=TimeInForce.GTC,
+                               stop_price=tick(stop), client_order_id=cid)
+    else:
+        req = LimitOrderRequest(symbol=symbol.upper(), qty=qty, side=s, time_in_force=TimeInForce.GTC,
+                                limit_price=tick(target), client_order_id=cid)
+    return tc.submit_order(req)
+
+
+def is_exit(order) -> bool:
+    return str(getattr(order, "client_order_id", "") or "").startswith(EXIT_TAG)
 
 
 def cancel_order(tc: TradingClient, order_id: str) -> None:

@@ -16,3 +16,4 @@ strategy_app/market_data/
 # Your saved choices for each strategy
 strategy_app/strategy_settings/
 strategy_app/tune_exits_results.csv
+strategy_app/sports_data/

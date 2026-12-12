@@ -6,12 +6,20 @@ backtest it, replay it bar by bar, and run it live against an Alpaca **paper** a
 ## Run
 
 ```
-pip install -r strategy_app/requirements.txt
 strategy_app\run_app.bat            (or, from the repo root: python -m streamlit run strategy_app/app.py)
 ```
 
-It opens at http://localhost:8501 and is only reachable from this computer (`.streamlit/config.toml`).
-To try it without keys, pick **Demo (synthetic)** as the data source.
+`run_app.bat` is the one launcher for everything in this repo. It installs any missing packages for both apps (into the
+same Python), then starts:
+
+| App | Address | What it is |
+|---|---|---|
+| Strategy Lab (this app) | http://localhost:8501 | stocks: backtests, Alpaca / IB paper trading, and the Sports lead-lag measurement |
+| NFL Lines Lab (`nfl_lines_lab/`) | http://127.0.0.1:5001/trading | NFL odds, predictions and Kalshi trading (paper / demo / live); its own minimised window |
+
+Each app links to the other (sidebar button here, **📈 Strategy Lab ↗** in NFL Lines Lab's menu). Closing a window
+stops that app. Both are only reachable from this computer. To try Strategy Lab without keys, pick
+**Demo (synthetic)** as the data source.
 
 ## Alpaca keys: `settings.toml`
 
@@ -173,7 +181,16 @@ range, the Brownian day trader) still trade only in regular hours.
   **Sync position on start** makes it take the strategy's current position immediately.
 - A reversal takes two polls: close the old position, then open the new one once the close has filled.
 - Exits close the entire position it finds for the symbol, including shares you traded by hand.
-- Stops and targets are checked on closed bars and acted on with market orders, not left as resting orders at Alpaca.
+- **Stop loss / take profit kept at the broker** (on by default when the global stop loss or take profit is on):
+  as soon as a position is open, they are placed at Alpaca (one OCO order) or Interactive Brokers (an OCA group) as
+  real orders, good until cancelled, priced from the broker's average price. So they fill when the price gets there,
+  not when a bar closes. When one fills the other is cancelled, and the app follows the broker and waits for the next
+  signal. They are cancelled before the strategy closes the position itself (the broker holds the shares for them),
+  replaced if the position size or the levels change, and cancelled by **Close all positions**. Stop orders only
+  trigger in regular hours, so outside them (and if the broker refuses the orders) the app checks the price at every
+  check and closes the position as soon as a level is reached.
+- The strategy's own stops and targets (and the global ones when the switch above is off) are checked on closed bars
+  and acted on with market orders.
   Stop-entry strategies get a real stop order for the next bar, cancelled if it has not filled by then.
 - Short selling needs a margin-enabled paper account and a shortable symbol.
 - **Keeps running without the page.** Live trading runs inside the app's server, not the browser tab, so refreshing,
@@ -188,7 +205,31 @@ range, the Brownian day trader) still trade only in regular hours.
   toggles on the Live tab; **Test alert** plays all three. Bursts of many events at once are merged into one alert.
 - Free Alpaca accounts get the IEX feed (real-time, IEX volume only). SIP needs a paid plan for the most recent 15 minutes.
 
-## Strategies
+## Sports lead-lag (sportsbooks vs Kalshi)
+
+The **🏈 Sports lead-lag** tab measures whether the US sportsbooks or Kalshi move first on game-winner prices
+(NFL, NBA, NHL, MLB, college football, men's college basketball, WNBA). Nothing is traded here; NFL Lines Lab's
+**Measured lead-lag** strategy trades NFL games on Kalshi with the result (see below).
+
+- **Data**: moneyline odds of the US books from [The Odds API](https://the-odds-api.com) (free key, 500 credits a
+  month). The key is shared with NFL Lines Lab: saving it in either app saves it for both (`nfl_lines_lab/.env` and
+  `[odds]` in `settings.toml`, both git-ignored), and both spend the same credits. The collector paces itself on the
+  credits the account has left, so NFL Lines Lab's own pulls slow it down rather than run the month out. Kalshi's
+  prices are public (free, no login).
+  **Start collecting** runs in the app's server, like live trading: it keeps going when the page is closed, and it
+  starts again by itself when the app is restarted (until you press **Stop**). A league
+  is snapshotted only when it has a game in the next 24 hours or in progress, and the snapshots are spread evenly so
+  the credits last the month (at least 15 minutes apart). Each snapshot saves every book's price (with the time that
+  book last changed it) and Kalshi's bid / ask at the same moment, in `sports_data/sports.duckdb` (not in git).
+- **Who leads** (press **Analyse**), per league, before the game and in play:
+  - *Gap closing*: when the books' fair price (median of the books, margin removed) and Kalshi differ, how much of
+    the gap each side closes by the next snapshot. The side that closes it is following.
+  - *Book changes*: when a bookmaker changes its price, how far Kalshi had already moved that way in the window
+    before, and how far it moves after (Kalshi's free 1-minute history).
+  - *Trading test*: buy the cheaper side on Kalshi when the gap is at least N cents, sell 5 / 15 / 30 / 60 minutes
+    later or hold to the result, after Kalshi's taker fee (0.07 × P × (1 − P), rounded up to the cent).
+- Games are matched by date and team names (Kalshi uses the city or school, the books the full name).
+
 
 The original scripts are in the repo's `strategies/` folder. These are re-implementations of each script's entry and exit rules on a shared engine, not the original scripts run
 as they are. Results will not match the originals' own backtests exactly (different fill model, costs and sizing).
@@ -315,8 +356,16 @@ class MyStrategy(Strategy):
 per-bar stop / target levels (`long_stop`, `short_stop`, `long_target`, `short_target`).
 Only use data up to bar *t* for the value at bar *t*. `tests/test_core.py` checks this for every strategy and preset.
 
+- **Hand-off to NFL Lines Lab**: every snapshot also writes the books' consensus for each game to
+  `sports_data/latest_books.json`, and every analysis writes the verdict and the trading test per holding time to
+  `sports_data/lead_lag.json`. The collector re-runs the analysis once a day. NFL Lines Lab's **Measured lead-lag**
+  strategy (Tuning page there; off by default) reads both: it trades only while NFL's verdict before the game is
+  "Sportsbooks lead", buys the Kalshi side that is cheaper than the books' fair price by the minimum edge after fees
+  right after a fresh snapshot, and sells after the most profitable holding time measured or once Kalshi has caught
+  up. The files are used because the two apps are separate processes and only one process can open the DuckDB file.
+
 ## Tests
 
 ```
-python strategy_app/tests/test_core.py
+python -m pytest strategy_app/tests nfl_lines_lab/tests
 ```
