@@ -576,6 +576,23 @@ with trade_col:
     if use_strat_exits:
         st.caption(describe_exits(strat_exits))
 
+    st.markdown("**Global stop loss & take profit** · every trade")
+    g1, g2 = st.columns(2)
+    prof.prep("risk::gsl_on", False)
+    gsl_on = g1.checkbox("Stop loss", key="risk::gsl_on",
+                         help="Close any trade that moves this % against its fill price. Works on top of the exits "
+                              "above (the strategy's or your own): whichever is hit first closes the trade.")
+    prof.prep("risk::gsl_pct", 2.0, low=0.05, high=50.0)
+    gsl_pct = g1.number_input("Stop loss %", 0.05, 50.0, step=0.05, key="risk::gsl_pct", disabled=not gsl_on,
+                              format="%.2f")
+    prof.prep("risk::gtp_on", False)
+    gtp_on = g2.checkbox("Take profit", key="risk::gtp_on",
+                         help="Take the profit once a trade moves this % in its favour. Works on top of the exits "
+                              "above: whichever is hit first closes the trade.")
+    prof.prep("risk::gtp_pct", 3.0, low=0.05, high=100.0)
+    gtp_pct = g2.number_input("Take profit %", 0.05, 100.0, step=0.05, key="risk::gtp_pct", disabled=not gtp_on,
+                              format="%.2f")
+
     with st.expander("Risk & exits", expanded=not use_strat_exits):
         prof.prep("risk::start_equity", 100_000.0, low=1000.0, high=1e9)
         start_equity = st.number_input("Starting equity $", 1000.0, 1e9, step=1000.0, key="risk::start_equity",
@@ -657,6 +674,8 @@ settings = Settings(start_equity=start_equity, direction=direction, sizing=sizin
 if use_strat_exits:
     base_exit = dict(stop="none", target="none", max_bars=0, time_exit_at_close=False)
     settings = replace(settings, **{**base_exit, **strat_exits})
+settings = replace(settings, global_stop_pct=float(gsl_pct) if gsl_on else 0.0,
+                   global_target_pct=float(gtp_pct) if gtp_on else 0.0)
 
 
 # =========================================================================== data

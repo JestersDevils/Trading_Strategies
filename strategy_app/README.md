@@ -71,6 +71,12 @@ Turn on **Settings on the Live page** at the top of the sidebar to move every se
   the rest open a short on their exit signal and cover on their entry signal ("mirrored" below).
 - **Use the strategy's exit rules**: on = the original script's stop / target / time exit / sizing, summarised under
   the checkbox; off = set your own under **Risk & exits**.
+- **Global stop loss & take profit**: a fixed % stop loss and/or take profit from the fill price on every trade, each
+  with its own switch. They work on top of the other exits (the strategy's own, or yours under Risk & exits):
+  whichever level is reached first closes the trade, so the original exits still work. They apply to the backtest,
+  the replay and live paper trading, and are saved per strategy. Trades closed by them show the exit reason
+  *global stop* or *global target*. `python tune_exits.py` finds the best values for every saved strategy with a
+  Monte Carlo test (see the top of that file), and `--apply` writes them into the strategy files.
 
 ## Saved strategy settings
 

@@ -42,6 +42,10 @@ class Settings:
     fractional: bool = False
     eod_flat: bool = False
     warmup: int = 0
+    # Global stop loss / take profit on every trade, on top of the exits above (0 = off). Whichever level is hit first
+    # closes the trade: a fixed % from the fill price, checked on every bar like the other stops and targets.
+    global_stop_pct: float = 0.0
+    global_target_pct: float = 0.0
 
 
 @dataclass
@@ -87,7 +91,7 @@ def backtest(df: pd.DataFrame, sig, s: Settings) -> Result:
         session_end[:-1] = days[1:] != days[:-1]
 
     cash, qty = s.start_equity, 0.0              # qty is signed: >0 long, <0 short
-    entry_px = entry_i = stop = target = None
+    entry_px = entry_i = stop = target = gstop = gtarget = None
     pending = None                               # target direction for next open: +1 / 0 / -1
     stop_order = None                            # (direction, price) for the next bar
     trades = []
@@ -99,7 +103,7 @@ def backtest(df: pd.DataFrame, sig, s: Settings) -> Result:
         return px * (1 + slip * side)
 
     def close(i, raw_px, reason):
-        nonlocal cash, qty, entry_px, entry_i, stop, target
+        nonlocal cash, qty, entry_px, entry_i, stop, target, gstop, gtarget
         d = 1 if qty > 0 else -1
         px = fill(raw_px, -d)
         cash += qty * px - abs(qty) * s.commission_per_share
@@ -107,10 +111,24 @@ def backtest(df: pd.DataFrame, sig, s: Settings) -> Result:
         trades.append({"side": "long" if d > 0 else "short", "entry_time": idx[entry_i], "exit_time": idx[i],
                        "entry_price": entry_px, "exit_price": px, "shares": abs(qty), "pnl": pnl,
                        "return_pct": d * (px / entry_px - 1) * 100, "bars": i - entry_i, "exit_reason": reason})
-        qty, entry_px, entry_i, stop, target = 0.0, None, None, None, None
+        qty, entry_px, entry_i, stop, target, gstop, gtarget = 0.0, None, None, None, None, None, None
+
+    def eff_stop():
+        """The stop that is hit first: the higher one for a long, the lower one for a short. (level, reason)"""
+        levels = [(v, r) for v, r in ((stop, "stop"), (gstop, "global stop")) if v is not None]
+        if not levels:
+            return None, None
+        return (max if qty > 0 else min)(levels, key=lambda t: t[0])
+
+    def eff_target():
+        """The target that is hit first: the lower one for a long, the higher one for a short. (level, reason)"""
+        levels = [(v, r) for v, r in ((target, "target"), (gtarget, "global target")) if v is not None]
+        if not levels:
+            return None, None
+        return (min if qty > 0 else max)(levels, key=lambda t: t[0])
 
     def open_(i, raw_px, d):
-        nonlocal cash, qty, entry_px, entry_i, stop, target
+        nonlocal cash, qty, entry_px, entry_i, stop, target, gstop, gtarget
         px = fill(raw_px, d)
         ref = i - 1 if i > 0 else 0
         stop_lvl = None
@@ -124,9 +142,12 @@ def backtest(df: pd.DataFrame, sig, s: Settings) -> Result:
                 stop_lvl = arr[ref]
         if stop_lvl is not None and (stop_lvl - px) * d >= 0:
             stop_lvl = None                       # a stop on the wrong side of the fill is meaningless
+        g_stop = px * (1 - d * s.global_stop_pct / 100) if s.global_stop_pct > 0 else None
+        size_stop = stop_lvl if g_stop is None else (g_stop if stop_lvl is None else
+                                                     (max if d > 0 else min)(stop_lvl, g_stop))
         equity_now = cash + qty * c[ref]
-        if s.sizing == "risk_percent" and stop_lvl is not None:
-            shares = equity_now * s.risk_percent / 100 / abs(px - stop_lvl)
+        if s.sizing == "risk_percent" and size_stop is not None:
+            shares = equity_now * s.risk_percent / 100 / abs(px - size_stop)
         else:
             shares = equity_now * s.percent_equity / 100 / px
         shares = min(shares, max(equity_now, 0) / (px + s.commission_per_share))   # no leverage
@@ -135,6 +156,8 @@ def backtest(df: pd.DataFrame, sig, s: Settings) -> Result:
             return
         qty, entry_px, entry_i, stop = d * shares, px, i, stop_lvl
         cash -= qty * px + shares * s.commission_per_share
+        gstop = g_stop
+        gtarget = px * (1 + d * s.global_target_pct / 100) if s.global_target_pct > 0 else None
         target = None
         if s.target == "percent":
             target = px * (1 + d * s.target_pct / 100)
@@ -162,17 +185,19 @@ def backtest(df: pd.DataFrame, sig, s: Settings) -> Result:
                 open_(i, min(o[i], lvl), -1)
         pending, stop_order = None, None
 
-        # 2) stop, then target
-        if qty > 0:
-            if stop is not None and l[i] <= stop:
-                close(i, min(o[i], stop), "stop")
-            elif target is not None and h[i] >= target:
-                close(i, max(o[i], target), "target")
-        elif qty < 0:
-            if stop is not None and h[i] >= stop:
-                close(i, max(o[i], stop), "stop")
-            elif target is not None and l[i] <= target:
-                close(i, min(o[i], target), "target")
+        # 2) stop, then target (the global ones too: whichever level is reached first)
+        if qty != 0:
+            (sl, s_why), (tp, t_why) = eff_stop(), eff_target()
+            if qty > 0:
+                if sl is not None and l[i] <= sl:
+                    close(i, min(o[i], sl), s_why)
+                elif tp is not None and h[i] >= tp:
+                    close(i, max(o[i], tp), t_why)
+            else:
+                if sl is not None and h[i] >= sl:
+                    close(i, max(o[i], sl), s_why)
+                elif tp is not None and l[i] <= tp:
+                    close(i, min(o[i], tp), t_why)
 
         # 3) session end, time exit, trailing, mark to market, schedule
         if qty != 0 and s.max_bars and s.time_exit_at_close and i - entry_i + 1 >= s.max_bars:
@@ -190,8 +215,10 @@ def backtest(df: pd.DataFrame, sig, s: Settings) -> Result:
                     stop = arr[i] if stop is None else (max(stop, arr[i]) if d > 0 else min(stop, arr[i]))
         eq[i] = cash + qty * c[i]
         pos_hist[i] = qty
-        stop_hist[i] = stop if stop is not None else np.nan
-        tgt_hist[i] = target if target is not None else np.nan
+        if qty != 0:
+            sl_, tp_ = eff_stop()[0], eff_target()[0]
+            stop_hist[i] = sl_ if sl_ is not None else np.nan
+            tgt_hist[i] = tp_ if tp_ is not None else np.nan
         wanted[i] = np.sign(qty)
         if i < s.warmup:
             continue
@@ -221,6 +248,7 @@ def backtest(df: pd.DataFrame, sig, s: Settings) -> Result:
 
     open_trade = None
     if qty != 0:
+        stop, target = eff_stop()[0], eff_target()[0]                  # the levels that protect the open trade now
         open_trade = {"side": "long" if qty > 0 else "short", "entry_time": idx[entry_i],
                       "entry_price": entry_px, "shares": abs(qty), "last_price": c[-1],
                       "unrealized_pnl": qty * (c[-1] - entry_px), "stop": stop, "target": target}
